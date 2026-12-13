@@ -83,8 +83,8 @@ function formatBytes(bytes: number): string {
 
 const DEFAULT_TUNNEL: TunnelSettings = {
   ssh_host: "",
-  ssh_port: 22,
-  remote_spec: "",
+  ssh_port: 2222,
+  remote_spec: "172.19.0.1:8090:127.0.0.1:8080",
   keepalive_secs: 30,
 };
 
@@ -136,6 +136,12 @@ function App() {
     const unlistenProgress = listen<DownloadProgress>("download-progress", (event) => {
       setDownloadProgress(event.payload);
     });
+    const unlistenTunnelFailed = listen<string>("tunnel-restart-failed", (event) => {
+      setLastEvent(`Туннель не восстановился: ${event.payload}`);
+    });
+    const unlistenTunnelRestarting = listen<string>("tunnel-restarting", () => {
+      setLastEvent("Туннель упал, перезапуск через 10 секунд...");
+    });
 
     refreshStatuses();
     const interval = setInterval(refreshStatuses, 3000);
@@ -154,6 +160,8 @@ function App() {
       unlistenRestarted.then((fn) => fn());
       unlistenFailed.then((fn) => fn());
       unlistenProgress.then((fn) => fn());
+      unlistenTunnelFailed.then((fn) => fn());
+      unlistenTunnelRestarting.then((fn) => fn());
       clearInterval(interval);
     };
   }, [refreshStatuses]);
@@ -248,7 +256,8 @@ function App() {
           },
         },
       });
-      setLastEvent("Настройки сохранены");
+      setTab("server");
+      setLastEvent("Настройки сохранены. Дальше: вкладка «Сервер» → «Запустить».");
     } catch (error) {
       setLastEvent(`Не удалось сохранить: ${error}`);
     }
@@ -273,7 +282,7 @@ function App() {
     if (!running) return <Badge variant="danger">Оффлайн</Badge>;
     return status === "online"
       ? <Badge variant="success">Онлайн</Badge>
-      : <Badge variant="danger">Процесс есть, сервер не отвечает</Badge>;
+      : <Badge variant="danger">Сервер не отвечает</Badge>;
   };
 
   return (
@@ -389,6 +398,11 @@ function App() {
               {tunnelStatus.status !== "running" && !tunnel.ssh_host && (
                 <p className="text-sm text-muted">
                   SSH-хост не настроен. Укажите его во вкладке «Настройки».
+                </p>
+              )}
+              {tunnelStatus.status !== "running" && tunnel.ssh_host && (
+                <p className="text-sm text-muted">
+                  Приложение видит только туннели, запущенные им. Ваш внешний туннель (через скрипт) здесь не отображается.
                 </p>
               )}
             </section>

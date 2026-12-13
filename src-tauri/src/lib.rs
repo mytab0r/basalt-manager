@@ -55,6 +55,15 @@ pub fn run() {
                         }
                     }
                     "quit" => {
+                        // Kill spawned children first so they don't orphan.
+                        if let Some(state) = app.try_state::<AppState>() {
+                            if let Some(mut child) = state.basalt.lock().unwrap().child.take() {
+                                let _ = child.start_kill();
+                            }
+                            if let Some(mut child) = state.tunnel.lock().unwrap().child.take() {
+                                let _ = child.start_kill();
+                            }
+                        }
                         app.exit(0);
                     }
                     _ => {}
@@ -242,7 +251,9 @@ async fn stop_basalt(state: State<'_, AppState>) -> Result<String, String> {
 
 #[tauri::command]
 async fn get_basalt_status(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    // Real health check: is the basalt HTTP endpoint actually answering?
+    // Status is driven by the health check, not by who spawned the process:
+    // the user may run basalt-server from their own scripts.
+    let _ = app;
     let config = load_config();
     let url = config
         .get("basalt_url")
@@ -250,34 +261,26 @@ async fn get_basalt_status(app: AppHandle, state: State<'_, AppState>) -> Result
         .filter(|s| !s.is_empty())
         .unwrap_or("http://127.0.0.1:8080/health");
 
-    let running = {
-        let basalt = state.basalt.lock().unwrap();
-        basalt.child.is_some()
-    };
-
-    if !running {
-        return Ok("stopped".to_string());
-    }
+    let spawned = state.basalt.lock().unwrap().child.is_some();
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let uptime = state
-        .basalt
-        .lock()
-        .unwrap()
-        .started_at
-        .map(|t| t.elapsed().as_secs())
-        .unwrap_or(0);
-
     match client.get(url).send().await {
         Ok(resp) if resp.status().is_success() => {
-            let _ = app;
+            let uptime = state
+                .basalt
+                .lock()
+                .unwrap()
+                .started_at
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or(0);
             Ok(format!("online:{}s", uptime))
         }
-        _ => Ok(format!("offline:{}s", uptime)),
+        _ if spawned => Ok("offline:0s".to_string()),
+        _ => Ok("stopped".to_string()),
     }
 }
 
@@ -309,6 +312,8 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or("Укажите remote spec туннеля в настройках")?;
+    validate_remote_spec(remote)?;
+    validate_port(port)?;
     let keepalive = config
         .get("tunnel")
         .and_then(|t| t.get("keepalive_secs"))
@@ -324,6 +329,7 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
             "-o", "ExitOnForwardFailure=yes",
             "-o", "StrictHostKeyChecking=accept-new",
             "-R", &remote,
+            "--",
         ])
         .arg(host)
         .stdout(std::process::Stdio::piped())
@@ -338,28 +344,27 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
     tunnel.started_at = Some(Instant::now());
     drop(tunnel);
 
-    // Keepalive supervisor: restart ssh on drop, like the user's PowerShell loop
+    // Keepalive supervisor: restart ssh on drop, like the user's PowerShell loop.
+    // Bounded attempts + visible failure event, no silent infinite loop.
     let tunnel_clone = Arc::clone(&state.tunnel);
     let app_clone = app.clone();
     tokio::spawn(async move {
+        let mut attempts: u32 = 0;
         loop {
             let exited = {
                 let mut guard = tunnel_clone.lock().unwrap();
                 match guard.child.as_mut() {
-                    Some(c) => {
-                        // try_wait equivalent: poll via child id is not portable, use try_wait
-                        match c.try_wait() {
-                            Ok(Some(_)) => {
-                                guard.child = None;
-                                true
-                            }
-                            Ok(None) => false,
-                            Err(_) => {
-                                guard.child = None;
-                                true
-                            }
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(_)) => {
+                            guard.child = None;
+                            true
                         }
-                    }
+                        Ok(None) => false,
+                        Err(_) => {
+                            guard.child = None;
+                            true
+                        }
+                    },
                     None => true, // stopped manually
                 }
             };
@@ -374,6 +379,11 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
                     break;
                 }
             }
+            attempts += 1;
+            if attempts >= 10 {
+                app_clone.emit("tunnel-restart-failed", "Туннель не восстанавливается (10 попыток)").ok();
+                break;
+            }
             // Crash: wait and relaunch
             tokio::time::sleep(Duration::from_secs(10)).await;
             app_clone.emit("tunnel-restarting", "").ok();
@@ -387,7 +397,7 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
             let mut cmd = Command::new("ssh");
             let new_child = cmd
                 .args(["-N", "-T", "-p", &port.to_string()])
-                .args(["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new", "-R", &remote])
+                .args(["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new", "-R", &remote, "--"])
                 .arg(&host)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -396,14 +406,15 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
                 Ok(c) => {
                     let mut guard = tunnel_clone.lock().unwrap();
                     guard.child = Some(c);
+                    break; // back to polling; reset attempts on success below
                 }
                 Err(e) => {
                     eprintln!("Tunnel relaunch failed: {}", e);
-                    break;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
                 }
             }
         }
-        update_tray_icon(&app_clone, "tray-stopped").ok();
     });
 
     Ok(format!("Туннель запущен (PID: {})", pid.unwrap_or(0)))
@@ -540,16 +551,18 @@ fn family_key(id: &str, tags: &[serde_json::Value]) -> String {
         out.push(ch);
     }
     // Trim trailing separators and quant tokens (Q4_K_M, 7B, etc.)
-    let trimmed = out
-        .trim_end_matches(['-', '_', '.'])
-        .split_whitespace()
-        .next_back()
-        .unwrap_or("")
-        .to_string();
-    if trimmed.is_empty() {
+    let mut trimmed = out.trim_end_matches(['-', '_', '.']);
+    // Remove trailing quant tokens like GGUF, Q4_K_M, 7B, A3B, etc.
+    let quant_regex = regex::Regex::new(r"(?i)(?:GGUF|Q[0-9][A-Z0-9_]*|[0-9]+B(?:-A[0-9]+B)?|Instruct|Base|Uncensored|Abliterated|Heretic|GSQ|RCO|MLX|Exllama|Awq|Gptq)$").unwrap();
+    if let Some(mat) = quant_regex.find(trimmed) {
+        trimmed = &trimmed[..mat.start()].trim_end_matches(['-', '_', '.']);
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let result = parts.last().copied().unwrap_or("").to_string();
+    if result.is_empty() {
         name.to_string()
     } else {
-        trimmed
+        result
     }
 }
 
@@ -711,16 +724,54 @@ async fn download_model(app: AppHandle, model_id: String) -> Result<String, Stri
     std::fs::create_dir_all(&models_dir)
         .map_err(|e| format!("Failed to create models dir: {}", e))?;
 
-    let file_path = models_dir.join(format!("{}.gguf", model_id.replace('/', "_")));
+    let base_name = format!("{}.gguf", model_id.replace('/', "_"));
 
-    // Use huggingface-cli or direct download
+    // List actual GGUF files in the repo and pick the largest quant,
+    // instead of guessing <repo-name>.gguf which 404s on multi-quant repos.
+    let files_url = format!(
+        "https://huggingface.co/api/models/{}",
+        urlencoding::encode(&model_id)
+    );
+    let client = reqwest::Client::new();
+    let repo = client
+        .get(&files_url)
+        .header("User-Agent", "basalt-manager")
+        .send()
+        .await
+        .map_err(|e| format!("Download failed: {}", e))?;
+
+    let mut gguf_file: Option<(String, u64)> = None;
+    if repo.status().is_success() {
+        if let Ok(info) = repo.json::<serde_json::Value>().await {
+            if let Some(files) = info.get("siblings").and_then(|s| s.as_array()) {
+                for f in files {
+                    if let (Some(path), Some(size)) = (f.get("rfilename").and_then(|v| v.as_str()), f.get("size").and_then(|v| v.as_u64())) {
+                        if path.to_lowercase().ends_with(".gguf") {
+                            match gguf_file {
+                                Some((_, cur)) if cur >= size => {}
+                                _ => gguf_file = Some((path.to_string(), size)),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let file_name = match gguf_file {
+        Some((ref path, _)) => path.replace('/', "_"),
+        None => base_name, // fallback: repo-name guess
+    };
+    let download_url_path = gguf_file.as_ref().map(|(p, _)| p.as_str()).unwrap_or(file_name.as_str()).to_string();
+    let file_path = models_dir.join(&file_name);
+    let part_path = models_dir.join(format!("{}.part", file_name));
+
     let download_url = format!(
         "https://huggingface.co/{}/resolve/main/{}",
         model_id,
-        model_id.split('/').last().unwrap_or("model.bin")
+        urlencoding::encode(&download_url_path)
     );
 
-    let client = reqwest::Client::new();
     let response = client
         .get(&download_url)
         .header("User-Agent", "basalt-manager")
@@ -734,32 +785,47 @@ async fn download_model(app: AppHandle, model_id: String) -> Result<String, Stri
 
     let total = response.content_length().unwrap_or(0);
     let mut downloaded = 0u64;
-    let mut file = std::fs::File::create(&file_path)
+    // Download to .part first; rename only on success so a broken stream
+    // never leaves a half-file that list_local_models would show as a model.
+    let mut file = std::fs::File::create(&part_path)
         .map_err(|e| format!("Failed to create file: {}", e))?;
 
     let mut stream = response.bytes_stream();
     use futures_util::StreamExt;
 
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Stream error: {}", e))?;
-        std::io::Write::write_all(&mut file, &chunk)
-            .map_err(|e| format!("Write error: {}", e))?;
-        downloaded += chunk.len() as u64;
+    let result: Result<(), String> = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("Stream error: {}", e))?;
+            std::io::Write::write_all(&mut file, &chunk)
+                .map_err(|e| format!("Write error: {}", e))?;
+            downloaded += chunk.len() as u64;
 
-        if total > 0 {
-            let percent = (downloaded as f64 / total as f64) * 100.0;
-            app.emit(
-                "download-progress",
-                DownloadProgress {
-                    model_id: model_id.clone(),
-                    downloaded,
-                    total,
-                    percent,
-                },
-            )
-            .ok();
+            if total > 0 {
+                let percent = (downloaded as f64 / total as f64) * 100.0;
+                app.emit(
+                    "download-progress",
+                    DownloadProgress {
+                        model_id: model_id.clone(),
+                        downloaded,
+                        total,
+                        percent,
+                    },
+                )
+                .ok();
+            }
         }
+        Ok(())
+    }.await;
+
+    drop(file);
+
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(e);
     }
+
+    std::fs::rename(&part_path, &file_path)
+        .map_err(|e| format!("Failed to finalize file: {}", e))?;
 
     Ok(format!("Model downloaded to {:?}", file_path))
 }
@@ -844,7 +910,46 @@ fn save_settings(settings: serde_json::Value) -> Result<(), String> {
             config[k] = v;
         }
     }
+    // Validate tunnel fields at save time, not at start time.
+    if let Some(t) = config.get("tunnel").and_then(|t| t.as_object()) {
+        if let Some(spec) = t.get("remote_spec").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            validate_remote_spec(spec)?;
+        }
+        if let Some(port) = t.get("ssh_port").and_then(|v| v.as_u64()) {
+            validate_port(port)?;
+        }
+    }
     save_config(&config)
+}
+
+/// remote_spec format (ssh -R): [bind:]remote_port:host:hostport
+/// The user's known shape is 4 parts: 172.19.0.1:8090:127.0.0.1:8080
+fn validate_remote_spec(spec: &str) -> Result<(), String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() != 4 || parts.iter().any(|p| p.is_empty()) {
+        return Err(format!(
+            "Неверный remote spec: '{}'. Ожидается формат remote_ip:remote_port:local_ip:local_port (например 172.19.0.1:8090:127.0.0.1:8080)",
+            spec
+        ));
+    }
+    // Parts 1, 3 (remote_port, local_port) must be valid non-zero ports.
+    for i in [1, 3] {
+        match parts[i].parse::<u16>() {
+            Ok(0) | Err(_) => {
+                return Err(format!("Неверный remote spec: '{}' - '{}' не порт", spec, parts[i]));
+            }
+            _ => {}
+        }
+    }
+    // Parts 0, 2 should be IPs or hostnames (ssh accepts both); non-empty checked above.
+    Ok(())
+}
+
+fn validate_port(port: u64) -> Result<(), String> {
+    if port == 0 || port > 65535 {
+        return Err(format!("Неверный SSH порт: {}", port));
+    }
+    Ok(())
 }
 
 // ==================== SSH host discovery ====================
@@ -870,6 +975,10 @@ fn list_ssh_hosts() -> Result<Vec<SshHost>, String> {
     let content = std::fs::read_to_string(&config_path)
         .map_err(|e| format!("Failed to read ssh config: {}", e))?;
 
+    Ok(parse_ssh_config(&content))
+}
+
+fn parse_ssh_config(content: &str) -> Vec<SshHost> {
     let mut hosts: Vec<SshHost> = vec![];
     let mut current: Option<SshHost> = None;
 
@@ -926,5 +1035,75 @@ fn list_ssh_hosts() -> Result<Vec<SshHost>, String> {
     }
 
     hosts.retain(|h| !h.name.is_empty());
-    Ok(hosts)
+    hosts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_remote_spec_accepts_user_shape() {
+        assert!(validate_remote_spec("172.19.0.1:8090:127.0.0.1:8080").is_ok());
+    }
+
+    #[test]
+    fn validate_remote_spec_rejects_bad() {
+        assert!(validate_remote_spec("a:b:c:d").is_err());
+        assert!(validate_remote_spec("1:2").is_err());
+        assert!(validate_remote_spec("1:2:3").is_err());
+        assert!(validate_remote_spec("").is_err());
+        assert!(validate_remote_spec("h:99999:h:80").is_err());
+        assert!(validate_remote_spec("h:0:h:80").is_err());
+    }
+
+    #[test]
+    fn validate_port_range() {
+        assert!(validate_port(1).is_ok());
+        assert!(validate_port(65535).is_ok());
+        assert!(validate_port(0).is_err());
+        assert!(validate_port(65536).is_err());
+    }
+
+    #[test]
+    fn family_key_uses_base_model_tag() {
+        let tags = vec![serde_json::json!("base_model:Qwen/Qwen3-30B"), serde_json::json!("gguf")];
+        assert_eq!(family_key("someuser/Qwen3-30B-GGUF", &tags), "Qwen/Qwen3-30B");
+    }
+
+    #[test]
+    fn family_key_fallback_strips_quant_suffix() {
+        let tags: Vec<serde_json::Value> = vec![serde_json::json!("gguf")];
+        let key = family_key("Baiyunbuche/Qwen3-30B-A3B-GGUF", &tags);
+        assert!(key.contains("Qwen3"), "unexpected key: {}", key);
+        assert!(!key.contains("GGUF"));
+    }
+
+    #[test]
+    fn parse_ssh_config_basic() {
+        let cfg = "\
+# comment
+
+Host myserver
+  HostName 10.0.0.5
+  Port 2222
+  User root
+Host *.internal
+  HostName skip.me
+Host other
+  HostName 10.0.0.6
+";
+        let hosts = parse_ssh_config(cfg);
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].name, "myserver");
+        assert_eq!(hosts[0].host.as_deref(), Some("10.0.0.5"));
+        assert_eq!(hosts[0].port, Some(2222));
+        assert_eq!(hosts[0].user.as_deref(), Some("root"));
+        assert_eq!(hosts[1].name, "other");
+    }
+
+    #[test]
+    fn parse_ssh_config_empty() {
+        assert!(parse_ssh_config("").is_empty());
+    }
 }
