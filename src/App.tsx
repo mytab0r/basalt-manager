@@ -5,7 +5,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
-import { Play, Square, AlertCircle, CheckCircle2, Clock, RefreshCw, Search, Download, HardDrive, Cpu } from "lucide-react";
+import { Play, Square, AlertCircle, CheckCircle2, Clock, RefreshCw, Search, Download, HardDrive, Cpu, ArrowUpCircle } from "lucide-react";
 
 interface StatusInfo {
   status: "running" | "stopped";
@@ -163,15 +163,41 @@ function App() {
     }
   };
 
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setLastEvent("Проверка обновлений...");
+    try {
+      const result = await invoke<string | null>("check_update");
+      setLastEvent(result ?? "Установлена последняя версия");
+    } catch (error) {
+      setLastEvent(`Проверка обновлений не удалась: ${error}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
   const basaltRunning = basaltStatus.status === "running";
 
   return (
     <div className="min-h-screen p-6 flex flex-col gap-6 max-w-md mx-auto">
       <header className="flex items-center justify-between">
         <h1 className="text-2xl font-bold tracking-tight">Basalt Manager</h1>
-        <Badge variant={basaltRunning ? "success" : "danger"}>
-          {basaltRunning ? "Онлайн" : "Оффлайн"}
-        </Badge>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Проверить обновления"
+            onClick={handleCheckUpdate}
+            disabled={checkingUpdate}
+          >
+            <ArrowUpCircle className="h-4 w-4" aria-hidden="true" />
+          </Button>
+          <Badge variant={basaltRunning ? "success" : "danger"}>
+            {basaltRunning ? "Онлайн" : "Оффлайн"}
+          </Badge>
+        </div>
       </header>
 
       {lastEvent && (
