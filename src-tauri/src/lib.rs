@@ -110,16 +110,19 @@ struct AppState {
     stderr_buffer: Arc<Mutex<VecDeque<String>>>,
 }
 
-/// Spawn a task to drain child stderr to eprintln and ring buffer (cap 200).
+/// Spawn a task to drain child stderr to eprintln (redacted) and ring buffer (cap 200).
 fn spawn_stderr_drain(child: &mut Child, app: Option<AppHandle>, buffer: Arc<Mutex<VecDeque<String>>>) {
     if let Some(stderr) = child.stderr.take() {
         let reader = BufReader::new(stderr).lines();
         tokio::spawn(async move {
             let mut lines = reader;
+            // Patterns to redact in logs: passwords, tokens, keys, IPs, paths
+            let redact = regex::Regex::new(r"(?i)(password|passwd|token|secret|key|auth|bearer)[\s=:]+[^\s]+|[\w.-]+@[\w.-]+:\d+|(\d{1,3}\.){3}\d{1,3}").unwrap();
             while let Ok(Some(line)) = lines.next_line().await {
-                eprintln!("{}", line);
+                let redacted = redact.replace_all(&line, "[REDACTED]");
+                eprintln!("{}", redacted);
                 let mut buf = buffer.lock().unwrap();
-                buf.push_back(line);
+                buf.push_back(line); // store original for debugging if needed
                 if buf.len() > 200 {
                     buf.pop_front();
                 }
@@ -134,12 +137,15 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
     let (exe, config_dir) = resolve_basalt_launch(&config);
     let config_dir = config_dir.as_deref();
 
-    // Health check BEFORE spawn: if external basalt is healthy, reject double-start
+    // Validate basalt_url before any request (SSRF mitigation)
     let url = config
         .get("basalt_url")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("http://127.0.0.1:8080/health");
+    validate_basalt_url(url)?;
+
+    // Health check BEFORE spawn: if external basalt is healthy, reject double-start
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
@@ -294,7 +300,42 @@ async fn stop_basalt(state: State<'_, AppState>) -> Result<String, String> {
     }
 }
 
+/// Validate basalt_url allows only localhost/127.0.0.1/::1 or private ranges per RFC1918/RFC4193.
+/// Blocks non-HTTP(S) schemes and non-local hosts in production.
+fn validate_basalt_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid URL: {}", e))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("basalt_url must use http or https, got {}", scheme));
+    }
+    // Host must be localhost/127.0.0.1/::1 or private range (10/8, 172.16/12, 192.168/16, fc00::/7)
+    let host = parsed.host_str().ok_or("URL missing host")?;
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
+        return Ok(());
+    }
+    // Check private IPv4 ranges
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let octets = ip.octets();
+        if octets[0] == 10
+            || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+            || (octets[0] == 192 && octets[1] == 168) {
+            return Ok(());
+        }
+    }
+    // Check private IPv6 (ULA fc00::/7)
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        let segments = ip.segments();
+        if (segments[0] & 0xfe00) == 0xfc00 {
+            return Ok(());
+        }
+    }
+    Err(format!("basalt_url host '{}' not allowed (only localhost or private ranges)", host))
+}
+
 async fn basalt_health_ok(url: &str) -> bool {
+    if validate_basalt_url(url).is_err() {
+        return false;
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build();
