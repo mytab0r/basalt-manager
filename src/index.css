@@ -1,0 +1,34 @@
+@import "tailwindcss";
+@import "./tokens.css";
+
+@theme {
+  --color-page: var(--color-surface-page);
+  --color-card: var(--color-surface-card);
+  --color-raised: var(--color-surface-raised);
+  --color-sunken: var(--color-surface-sunken);
+  --color-ink: var(--color-text-primary);
+  --color-muted: var(--color-text-secondary);
+  --color-edge: var(--color-border-default);
+  --color-accent: var(--color-action-primary);
+  --color-accent-hover: var(--color-action-primary-hover);
+  --color-danger: var(--color-action-destructive);
+  --color-danger-hover: var(--color-action-destructive-hover);
+  --color-success: var(--color-feedback-success-icon);
+  --color-warning: var(--color-feedback-warning-icon);
+  --color-error: var(--color-feedback-error-icon);
+  --color-info: var(--color-feedback-info-icon);
+}
+
+@layer base {
+  /* ds-allow-hardcode:start */
+  :root {
+    font-family: Inter, system-ui, -apple-system, sans-serif;
+  }
+  /* ds-allow-hardcode:end */
+
+  body {
+    margin: 0;
+    background: var(--color-surface-page);
+    color: var(--color-text-primary);
+  }
+}

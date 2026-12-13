@@ -1,0 +1,25 @@
+# Node
+node_modules/
+dist/
+*.local
+
+# Rust
+target/
+**/*.rs.bk
+
+# Tauri
+.gen/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*

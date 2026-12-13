@@ -1,0 +1,30 @@
+[package]
+name = "basalt-manager"
+version = "0.1.0"
+description = "Basalt server manager with system tray"
+authors = ["you"]
+edition = "2021"
+
+[lib]
+name = "basalt_manager_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.0.0", features = [] }
+
+[dependencies]
+tauri = { version = "2.0.0", features = ["tray-icon"] }
+tauri-plugin-dialog = "2.0.0"
+tauri-plugin-shell = "2.0.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reqwest = { version = "0.12", features = ["json", "stream"] }
+futures-util = "0.3"
+dirs = "5.0"
+urlencoding = "2.1"
+tokio = { version = "1", features = ["process", "io-util", "sync", "time"] }
+
+[features]
+# this feature is used for production builds or when `devPath` points to the filesystem and the built-in dev server is disabled.
+# If you use cargo directly instead of tauri's cli you can add this feature flag to you commands with `cargo build --features tauri/custom-protocol`.
+custom-protocol = ["tauri/custom-protocol"]
