@@ -25,3 +25,5 @@ Thumbs.db
 npm-debug.log*updater-key.pem
 
 updater-key.pem
+.claude/
+src-tauri/gen/
