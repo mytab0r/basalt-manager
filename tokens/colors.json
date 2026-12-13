@@ -5,18 +5,25 @@
   "primitive": {
     "$description": "Raw color palette. Never reference directly in components",
 
-    "gray": {
-      "50":  { "$type": "color", "$value": "#f9fafb" },
-      "100": { "$type": "color", "$value": "#f3f4f6" },
-      "200": { "$type": "color", "$value": "#e5e7eb" },
-      "300": { "$type": "color", "$value": "#d1d5db" },
-      "400": { "$type": "color", "$value": "#9ca3af" },
-      "500": { "$type": "color", "$value": "#6b7280" },
-      "600": { "$type": "color", "$value": "#4b5563" },
-      "700": { "$type": "color", "$value": "#374151" },
-      "800": { "$type": "color", "$value": "#1f2937" },
-      "900": { "$type": "color", "$value": "#111827" },
-      "950": { "$type": "color", "$value": "#030712" }
+    "neutral": {
+      "50":  { "$type": "color", "$value": "#fafaf9" },
+      "100": { "$type": "color", "$value": "#f5f5f3" },
+      "200": { "$type": "color", "$value": "#e7e5e1" },
+      "300": { "$type": "color", "$value": "#d6d3d1" },
+      "400": { "$type": "color", "$value": "#a8a8a3" },
+      "500": { "$type": "color", "$value": "#78716c" },
+      "600": { "$type": "color", "$value": "#57534e" },
+      "700": { "$type": "color", "$value": "#44403c" },
+      "800": { "$type": "color", "$value": "#26282a" },
+      "900": { "$type": "color", "$value": "#0f1011" },
+      "950": { "$type": "color", "$value": "#08090a" }
+    },
+    "silver": {
+      "100": { "$type": "color", "$value": "#e5e5e6" }
+    },
+    "hairline": {
+      "light": { "$type": "color", "$value": "#00000014" },
+      "dark":  { "$type": "color", "$value": "#ffffff14" }
     },
     "blue": {
       "50":  { "$type": "color", "$value": "#eff6ff" },
@@ -94,9 +101,9 @@
       "primary":           { "$type": "color", "$value": "{primitive.blue.600}" },
       "primary-hover":     { "$type": "color", "$value": "{primitive.blue.700}" },
       "primary-active":    { "$type": "color", "$value": "{primitive.blue.800}" },
-      "secondary":         { "$type": "color", "$value": "{primitive.gray.100}" },
-      "secondary-hover":   { "$type": "color", "$value": "{primitive.gray.200}" },
-      "secondary-active":  { "$type": "color", "$value": "{primitive.gray.300}" },
+      "secondary":         { "$type": "color", "$value": "{primitive.neutral.100}" },
+      "secondary-hover":   { "$type": "color", "$value": "{primitive.neutral.200}" },
+      "secondary-active":  { "$type": "color", "$value": "{primitive.neutral.300}" },
       "destructive":       { "$type": "color", "$value": "{primitive.red.600}" },
       "destructive-hover": { "$type": "color", "$value": "{primitive.red.700}" }
     },
@@ -121,31 +128,31 @@
     },
 
     "text": {
-      "primary":     { "$type": "color", "$value": "{primitive.gray.900}", "$description": "Main body text: 15.4:1 on white" },
-      "secondary":   { "$type": "color", "$value": "{primitive.gray.600}", "$description": "Supporting text: 5.7:1 on white" },
-      "tertiary":    { "$type": "color", "$value": "{primitive.gray.400}", "$description": "Placeholder text: use only as hint, not essential info" },
-      "disabled":    { "$type": "color", "$value": "{primitive.gray.300}" },
-      "on-action":   { "$type": "color", "$value": "{primitive.white}", "$description": "Text on primary action bg: 8.6:1 on blue-600" },
-      "on-dark":     { "$type": "color", "$value": "{primitive.gray.50}" },
+      "primary":     { "$type": "color", "$value": "{primitive.neutral.900}", "$description": "Main body text: 17.2:1 on light page" },
+      "secondary":   { "$type": "color", "$value": "{primitive.neutral.600}", "$description": "Supporting text: 7.2:1 on light page" },
+      "tertiary":    { "$type": "color", "$value": "{primitive.neutral.400}", "$description": "Placeholder text: use only as hint, not essential info" },
+      "disabled":    { "$type": "color", "$value": "{primitive.neutral.300}" },
+      "on-action":   { "$type": "color", "$value": "{primitive.white}", "$description": "Text on primary action bg: 5.2:1 on blue-600" },
+      "on-dark":     { "$type": "color", "$value": "{primitive.neutral.50}" },
       "link":        { "$type": "color", "$value": "{primitive.blue.600}" },
-      "link-hover":  { "$type": "color", "$value": "{primitive.blue.800}" }
+      "link-hover":  { "$type": "color", "$value": "{primitive.blue.700}" }
     },
 
     "surface": {
-      "page":        { "$type": "color", "$value": "{primitive.white}" },
+      "page":        { "$type": "color", "$value": "{primitive.neutral.100}" },
       "card":        { "$type": "color", "$value": "{primitive.white}" },
       "raised":      { "$type": "color", "$value": "{primitive.white}" },
-      "sunken":      { "$type": "color", "$value": "{primitive.gray.50}" },
+      "sunken":      { "$type": "color", "$value": "{primitive.neutral.50}" },
       "overlay":     { "$type": "color", "$value": "rgba(0, 0, 0, 0.5)", "$description": "Modal/drawer backdrop" },
-      "disabled":    { "$type": "color", "$value": "{primitive.gray.100}" }
+      "disabled":    { "$type": "color", "$value": "{primitive.neutral.100}" }
     },
 
     "border": {
-      "default":     { "$type": "color", "$value": "{primitive.gray.200}", "$description": "Decorative dividers/card edges (sub-3:1 by design)" },
-      "strong":      { "$type": "color", "$value": "{primitive.gray.500}", "$description": "Essential control boundary: 4.8:1 on page, meets WCAG 1.4.11 (3:1)" },
+      "default":     { "$type": "color", "$value": "{primitive.hairline.light}", "$description": "Hairline 0.08 alpha" },
+      "strong":      { "$type": "color", "$value": "{primitive.neutral.500}", "$description": "Essential control boundary: 4.5:1 on light page, meets WCAG 1.4.11 (3:1)" },
       "focus":       { "$type": "color", "$value": "{primitive.blue.500}" },
       "error":       { "$type": "color", "$value": "{primitive.red.500}" },
-      "disabled":    { "$type": "color", "$value": "{primitive.gray.200}" }
+      "disabled":    { "$type": "color", "$value": "{primitive.neutral.200}" }
     },
 
     "interactive": {
@@ -165,6 +172,7 @@
       "primary-bg-hover":     { "$type": "color", "$value": "{semantic.action.primary-hover}" },
       "primary-bg-active":    { "$type": "color", "$value": "{semantic.action.primary-active}" },
       "primary-text":         { "$type": "color", "$value": "{semantic.text.on-action}" },
+      "destructive-on-action": { "$type": "color", "$value": "{primitive.white}" },
       "secondary-bg":         { "$type": "color", "$value": "{semantic.action.secondary}" },
       "secondary-bg-hover":   { "$type": "color", "$value": "{semantic.action.secondary-hover}" },
       "secondary-text":       { "$type": "color", "$value": "{semantic.text.primary}" },
@@ -173,7 +181,7 @@
       "ghost-text":           { "$type": "color", "$value": "{semantic.text.primary}" },
       "destructive-bg":       { "$type": "color", "$value": "{semantic.action.destructive}" },
       "destructive-bg-hover": { "$type": "color", "$value": "{semantic.action.destructive-hover}" },
-      "destructive-text":     { "$type": "color", "$value": "{semantic.text.on-action}" },
+      "destructive-text":     { "$type": "color", "$value": "{primitive.white}" },
       "disabled-bg":          { "$type": "color", "$value": "{semantic.surface.disabled}" },
       "disabled-text":        { "$type": "color", "$value": "{semantic.text.disabled}" }
     },
@@ -195,8 +203,8 @@
     },
 
     "badge": {
-      "neutral-bg":   { "$type": "color", "$value": "{primitive.gray.100}" },
-      "neutral-text":  { "$type": "color", "$value": "{primitive.gray.700}" },
+      "neutral-bg":   { "$type": "color", "$value": "{primitive.neutral.100}" },
+      "neutral-text":  { "$type": "color", "$value": "{primitive.neutral.700}" },
       "primary-bg":   { "$type": "color", "$value": "{primitive.blue.100}" },
       "primary-text":  { "$type": "color", "$value": "{primitive.blue.700}" },
       "success-bg":   { "$type": "color", "$value": "{primitive.green.100}" },
@@ -208,8 +216,8 @@
     },
 
     "avatar": {
-      "bg":     { "$type": "color", "$value": "{primitive.gray.200}" },
-      "text":   { "$type": "color", "$value": "{primitive.gray.700}" },
+      "bg":     { "$type": "color", "$value": "{primitive.neutral.200}" },
+      "text":   { "$type": "color", "$value": "{primitive.neutral.700}" },
       "border": { "$type": "color", "$value": "{primitive.white}" }
     }
   },
@@ -218,29 +226,30 @@
     "$description": "Dark mode semantic overrides, swapped at :root[data-theme='dark']",
 
     "text": {
-      "primary":   { "$type": "color", "$value": "{primitive.gray.50}" },
-      "secondary": { "$type": "color", "$value": "{primitive.gray.400}" },
-      "tertiary":  { "$type": "color", "$value": "{primitive.gray.500}" },
-      "disabled":  { "$type": "color", "$value": "{primitive.gray.600}" },
-      "on-action": { "$type": "color", "$value": "{primitive.white}" },
+      "primary":   { "$type": "color", "$value": "{primitive.neutral.50}" },
+      "secondary": { "$type": "color", "$value": "{primitive.neutral.400}" },
+      "tertiary":  { "$type": "color", "$value": "{primitive.neutral.500}" },
+      "disabled":  { "$type": "color", "$value": "{primitive.neutral.600}" },
+      "on-action": { "$type": "color", "$value": "{primitive.neutral.900}", "$description": "Dark text on silver primary #e5e5e6" },
       "link":      { "$type": "color", "$value": "{primitive.blue.400}", "$description": "Lighter in dark for ≥4.5:1 on dark surfaces (blue.600 fails)" },
       "link-hover":{ "$type": "color", "$value": "{primitive.blue.300}" }
     },
     "surface": {
-      "page":   { "$type": "color", "$value": "{primitive.gray.950}" },
-      "card":   { "$type": "color", "$value": "{primitive.gray.900}" },
-      "raised": { "$type": "color", "$value": "{primitive.gray.800}" },
+      "page":   { "$type": "color", "$value": "{primitive.neutral.950}" },
+      "card":   { "$type": "color", "$value": "{primitive.neutral.900}" },
+      "raised": { "$type": "color", "$value": "{primitive.neutral.800}" },
       "sunken": { "$type": "color", "$value": "{primitive.black}" }
     },
     "border": {
-      "default": { "$type": "color", "$value": "{primitive.gray.800}", "$description": "Decorative (sub-3:1 by design)" },
-      "strong":  { "$type": "color", "$value": "{primitive.gray.500}", "$description": "Essential control boundary: 4.2:1 on dark page (meets 3:1)" }
+      "default": { "$type": "color", "$value": "{primitive.hairline.dark}", "$description": "Hairline 0.08 alpha" },
+      "strong":  { "$type": "color", "$value": "{primitive.neutral.500}", "$description": "Essential control boundary: 4.1:1 on dark page (meets 3:1)" }
     },
     "action": {
-      "primary":       { "$type": "color", "$value": "{primitive.blue.600}", "$description": "blue.600 keeps white on-action ≥4.5:1 on dark (blue.500 = 3.68 fails)" },
-      "primary-hover": { "$type": "color", "$value": "{primitive.blue.700}", "$description": "Darkens on hover so white text stays ≥4.5:1" },
-      "secondary":     { "$type": "color", "$value": "{primitive.gray.800}" },
-      "secondary-hover":{ "$type": "color", "$value": "{primitive.gray.700}" }
+      "primary":       { "$type": "color", "$value": "{primitive.silver.100}", "$description": "Accent #e5e5e6 for dark" },
+      "primary-hover": { "$type": "color", "$value": "{primitive.neutral.200}", "$description": "Hover lighter" },
+      "primary-active": { "$type": "color", "$value": "{primitive.neutral.300}", "$description": "Active" },
+      "secondary":     { "$type": "color", "$value": "{primitive.neutral.800}" },
+      "secondary-hover":{ "$type": "color", "$value": "{primitive.neutral.700}" }
     }
   }
 }
