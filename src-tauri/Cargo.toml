@@ -1,6 +1,6 @@
 [package]
 name = "basalt-manager"
-version = "0.2.3"
+version = "0.2.4"
 description = "Basalt server manager with system tray"
 authors = ["you"]
 edition = "2021"

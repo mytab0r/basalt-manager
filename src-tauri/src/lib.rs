@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State, tray::TrayIconBuilder, menu::{Menu, MenuItem}, image::Image};
 use tokio::process::{Child, Command};
@@ -110,19 +110,29 @@ struct AppState {
     stderr_buffer: Arc<Mutex<VecDeque<String>>>,
 }
 
+/// Redact secrets/hosts from a stderr line before it is logged or buffered.
+fn redact_stderr_line(line: &str) -> String {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)\b(password|passwd|authorization|token|secret|api-key|apikey|auth|bearer|session|cookie)\b["']?\s*[:=]\s*["']?(?:bearer\s+["']?)?[^\s"',}]+|\bbearer\s+[^\s"',}]+|[\w.-]+@[\w.-]+:\d+|(\d{1,3}\.){3}\d{1,3}"#,
+        )
+        .unwrap()
+    });
+    re.replace_all(line, "[REDACTED]").into_owned()
+}
+
 /// Spawn a task to drain child stderr to eprintln (redacted) and ring buffer (cap 200).
 fn spawn_stderr_drain(child: &mut Child, app: Option<AppHandle>, buffer: Arc<Mutex<VecDeque<String>>>) {
     if let Some(stderr) = child.stderr.take() {
         let reader = BufReader::new(stderr).lines();
         tokio::spawn(async move {
             let mut lines = reader;
-            // Patterns to redact in logs: passwords, tokens, keys, IPs, paths
-            let redact = regex::Regex::new(r"(?i)(password|passwd|token|secret|key|auth|bearer)[\s=:]+[^\s]+|[\w.-]+@[\w.-]+:\d+|(\d{1,3}\.){3}\d{1,3}").unwrap();
             while let Ok(Some(line)) = lines.next_line().await {
-                let redacted = redact.replace_all(&line, "[REDACTED]");
+                let redacted = redact_stderr_line(&line);
                 eprintln!("{}", redacted);
                 let mut buf = buffer.lock().unwrap();
-                buf.push_back(line); // store original for debugging if needed
+                buf.push_back(redacted);
                 if buf.len() > 200 {
                     buf.pop_front();
                 }
@@ -147,6 +157,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
 
     // Health check BEFORE spawn: if external basalt is healthy, reject double-start
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()
         .map_err(|e| e.to_string())?;
@@ -304,6 +315,9 @@ async fn stop_basalt(state: State<'_, AppState>) -> Result<String, String> {
 /// Blocks non-HTTP(S) schemes and non-local hosts in production.
 fn validate_basalt_url(url: &str) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid URL: {}", e))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("basalt_url must not contain username or password".to_string());
+    }
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(format!("basalt_url must use http or https, got {}", scheme));
@@ -337,6 +351,7 @@ async fn basalt_health_ok(url: &str) -> bool {
         return false;
     }
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build();
     match client {
@@ -1366,5 +1381,42 @@ Host other
         assert_eq!(config["basalt_extra_args"], "--ctx-size 8192");
         assert_eq!(config["basalt_path"], "/old");
         assert_eq!(config["selected_model"], "m1");
+    }
+
+    #[test]
+    fn redact_authorization_bearer() {
+        let out = redact_stderr_line("Authorization: Bearer abc123xyz");
+        assert!(out.contains("REDACTED"), "unexpected: {}", out);
+        assert!(!out.contains("abc123xyz"), "secret leaked: {}", out);
+    }
+
+    #[test]
+    fn redact_json_password() {
+        let out = redact_stderr_line(r#"{"password": "hunter2"}"#);
+        assert!(!out.contains("hunter2"), "secret leaked: {}", out);
+    }
+
+    #[test]
+    fn redact_ipv4() {
+        let out = redact_stderr_line("connecting to 192.168.1.50:8080");
+        assert!(!out.contains("192.168.1.50"), "ip leaked: {}", out);
+    }
+
+    #[test]
+    fn redact_no_false_positive_llama() {
+        let line = "llama_model_load: n_ctx = 8192, n_token = 32000";
+        assert_eq!(redact_stderr_line(line), line);
+    }
+
+    #[test]
+    fn redact_empty() {
+        assert_eq!(redact_stderr_line(""), "");
+    }
+
+    #[test]
+    fn validate_basalt_url_userinfo_and_public_host() {
+        assert!(validate_basalt_url("http://user:pass@127.0.0.1:8080/health").is_err());
+        assert!(validate_basalt_url("http://127.0.0.1:8080/health").is_ok());
+        assert!(validate_basalt_url("https://8.8.8.8/health").is_err());
     }
 }
