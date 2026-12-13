@@ -1,6 +1,5 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use std::io::Write as _;
 use tauri::{AppHandle, Emitter, Manager, State, tray::TrayIconBuilder, menu::{Menu, MenuItem}, image::Image};
 use tokio::process::{Child, Command};
 use serde::{Deserialize, Serialize};
@@ -35,8 +34,7 @@ pub fn run() {
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
             // Load initial tray icon (stopped = red)
-            let tray_icon = Image::from_bytes(include_bytes!("../icons/tray/tray-stopped.ico"))
-                .expect("failed to load tray icon");
+            let tray_icon = load_tray_image("tray-stopped").expect("failed to load tray icon");
 
             // Build tray icon
             let _tray = TrayIconBuilder::with_id("main-tray")
@@ -45,7 +43,7 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
-                        if let Some(window) = app.get_window("main") {
+                        if let Some(window) = app.get_webview_window("main") {
                             window.show().unwrap();
                             window.set_focus().unwrap();
                         }
@@ -58,7 +56,7 @@ pub fn run() {
                 .build(app)?;
 
             // Hide window on close instead of quitting
-            if let Some(window) = app.get_window("main") {
+            if let Some(window) = app.get_webview_window("main") {
                 let window_clone = window.clone();
                 window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -121,43 +119,49 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
     let app_clone = app.clone();
 
     tokio::spawn(async move {
-        let mut child = basalt_clone.lock().unwrap().child.take().unwrap();
-        let status = child.wait().await;
-
-        let mut basalt = basalt_clone.lock().unwrap();
-        basalt.child = None;
-        basalt.started_at = None;
-
-        let should_restart = match status {
-            Ok(exit_status) => {
-                if !basalt.manually_stopped {
-                    // Crashed - auto restart
-                    basalt.restart_count += 1;
-                    eprintln!("Basalt crashed (exit code: {:?}), restart #{}", exit_status.code(), basalt.restart_count);
-                    app_clone.emit("basalt-crashed", format!("Process crashed with code {:?}", exit_status.code())).ok();
-                    true
-                } else {
-                    basalt.restart_count = 0;
-                    false
-                }
-            }
-            Err(e) => {
-                if !basalt.manually_stopped {
-                    eprintln!("Basalt error: {}", e);
-                    app_clone.emit("basalt-crashed", format!("Process error: {}", e)).ok();
-                    true
-                } else {
-                    false
-                }
+        let mut child = {
+            let mut guard = basalt_clone.lock().unwrap();
+            match guard.child.take() {
+                Some(c) => c,
+                None => return,
             }
         };
+        let status = child.wait().await;
+
+        let should_restart = {
+            let mut basalt = basalt_clone.lock().unwrap();
+            basalt.child = None;
+            basalt.started_at = None;
+
+            match status {
+                Ok(exit_status) => {
+                    if !basalt.manually_stopped {
+                        basalt.restart_count += 1;
+                        eprintln!("Basalt crashed (exit code: {:?}), restart #{}", exit_status.code(), basalt.restart_count);
+                        app_clone.emit("basalt-crashed", format!("Process crashed with code {:?}", exit_status.code())).ok();
+                        true
+                    } else {
+                        basalt.restart_count = 0;
+                        false
+                    }
+                }
+                Err(e) => {
+                    if !basalt.manually_stopped {
+                        eprintln!("Basalt error: {}", e);
+                        app_clone.emit("basalt-crashed", format!("Process error: {}", e)).ok();
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }; // basalt guard dropped here
 
         // Update tray icon
         update_tray_icon(&app_clone, if should_restart { "tray-restarting" } else { "tray-stopped" }).ok();
 
         // Auto-restart with exponential backoff
         if should_restart {
-            drop(basalt);
             let mut delay = 1;
             let max_delay = 60;
             let mut attempts = 0;
@@ -201,11 +205,10 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
 
 #[tauri::command]
 async fn stop_basalt(state: State<'_, AppState>) -> Result<String, String> {
-    let mut basalt = state.basalt.lock().unwrap();
+    let child = state.basalt.lock().unwrap().child.take();
+    state.basalt.lock().unwrap().manually_stopped = true;
 
-    if let Some(mut child) = basalt.child.take() {
-        basalt.manually_stopped = true;
-
+    if let Some(mut child) = child {
         // Try graceful shutdown first
         let _ = child.kill().await;
 
@@ -228,7 +231,7 @@ fn get_basalt_status(state: State<'_, AppState>) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+async fn start_tunnel(_app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
     let mut tunnel = state.tunnel.lock().unwrap();
 
     if tunnel.child.is_some() {
@@ -251,9 +254,9 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
 
 #[tauri::command]
 async fn stop_tunnel(state: State<'_, AppState>) -> Result<String, String> {
-    let mut tunnel = state.tunnel.lock().unwrap();
+    let child = state.tunnel.lock().unwrap().child.take();
 
-    if let Some(mut child) = tunnel.child.take() {
+    if let Some(mut child) = child {
         let _ = child.kill().await;
         Ok("Туннель остановлен".to_string())
     } else {
@@ -273,15 +276,21 @@ fn get_tunnel_status(state: State<'_, AppState>) -> Result<String, String> {
     }
 }
 
-fn update_tray_icon(app: &AppHandle, icon_name: &str) -> Result<(), String> {
-    let icon_bytes = match icon_name {
-        "tray-running" => include_bytes!("../icons/tray/tray-running.ico"),
-        "tray-stopped" => include_bytes!("../icons/tray/tray-stopped.ico"),
-        "tray-restarting" => include_bytes!("../icons/tray/tray-restarting.ico"),
+fn load_tray_image(name: &str) -> Result<Image<'static>, String> {
+    let bytes: &[u8] = match name {
+        "tray-running" => include_bytes!("../icons/tray/tray-running.png"),
+        "tray-stopped" => include_bytes!("../icons/tray/tray-stopped.png"),
+        "tray-restarting" => include_bytes!("../icons/tray/tray-restarting.png"),
         _ => return Err("Unknown icon".to_string()),
     };
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok(Image::new_owned(rgba.into_raw(), w, h))
+}
 
-    let image = Image::from_bytes(icon_bytes).map_err(|e| e.to_string())?;
+fn update_tray_icon(app: &AppHandle, icon_name: &str) -> Result<(), String> {
+    let image = load_tray_image(icon_name)?;
 
     if let Some(tray) = app.tray_by_id("main-tray") {
         tray.set_icon(Some(image)).map_err(|e| e.to_string())?;
@@ -312,9 +321,9 @@ pub struct DownloadProgress {
 #[tauri::command]
 async fn search_models(query: String, limit: Option<u32>) -> Result<Vec<ModelInfo>, String> {
     let url = format!(
-        "https://huggingface.co/api/models?search={}&sort=downloads&direction=-1&limit={}",
+        "https://huggingface.co/api/models?search={}&pipeline_tag=text-generation&sort=downloads&direction=-1&limit={}",
         urlencoding::encode(&query),
-        limit.unwrap_or(20)
+        limit.unwrap_or(20) * 3
     );
 
     let client = reqwest::Client::new();
@@ -334,8 +343,15 @@ async fn search_models(query: String, limit: Option<u32>) -> Result<Vec<ModelInf
         .await
         .map_err(|e| format!("Failed to parse response: {}", e))?;
 
+    // Basalt runs llama.cpp, so only GGUF repos are usable.
     let result: Vec<ModelInfo> = models
         .into_iter()
+        .filter(|m| {
+            m.get("tags")
+                .and_then(|t| t.as_array())
+                .map(|tags| tags.iter().any(|t| t.as_str() == Some("gguf")))
+                .unwrap_or(false)
+        })
         .filter_map(|m| {
             let id = m.get("id")?.as_str()?.to_string();
             let downloads = m.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -351,6 +367,7 @@ async fn search_models(query: String, limit: Option<u32>) -> Result<Vec<ModelInf
                 description: None,
             })
         })
+        .take(limit.unwrap_or(20) as usize)
         .collect();
 
     Ok(result)
