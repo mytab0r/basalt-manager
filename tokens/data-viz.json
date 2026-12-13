@@ -49,11 +49,11 @@
   "grid": {
     "$description": "Non-essential gridlines: low contrast is acceptable (decorative reference).",
     "line": { "$type": "color", "$value": "{semantic.border.default}" },
-    "line-subtle": { "$type": "color", "$value": "{primitive.gray.100}" }
+    "line-subtle": { "$type": "color", "$value": "{primitive.neutral.100}" }
   },
 
   "surface": {
-    "tooltip-bg": { "$type": "color", "$value": "{primitive.gray.900}", "$description": "Dark tooltip surface (inverse of page)" },
+    "tooltip-bg": { "$type": "color", "$value": "{primitive.neutral.900}", "$description": "Dark tooltip surface (inverse of page)" },
     "tooltip-text": { "$type": "color", "$value": "{semantic.text.on-dark}" },
     "plot-bg": { "$type": "color", "$value": "{semantic.surface.page}" }
   }

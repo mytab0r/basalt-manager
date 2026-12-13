@@ -8,9 +8,9 @@ const buttonVariants = cva(
     variants: {
       variant: {
         default:
-          "bg-accent text-white hover:bg-accent-hover active:bg-accent",
+          "bg-accent text-on-accent hover:bg-accent-hover active:bg-accent",
         destructive:
-          "bg-danger text-white hover:bg-danger-hover",
+          "bg-danger text-on-danger hover:bg-danger-hover active:bg-danger",
         secondary:
           "border border-edge bg-transparent text-ink hover:bg-sunken",
         ghost: "text-ink hover:bg-sunken",

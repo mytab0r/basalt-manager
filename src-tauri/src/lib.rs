@@ -1,7 +1,9 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State, tray::TrayIconBuilder, menu::{Menu, MenuItem}, image::Image};
 use tokio::process::{Child, Command};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use serde::{Deserialize, Serialize};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -13,6 +15,7 @@ pub fn run() {
         .manage(AppState {
             basalt: Arc::new(Mutex::new(BasaltState::default())),
             tunnel: Arc::new(Mutex::new(TunnelState::default())),
+            stderr_buffer: Arc::new(Mutex::new(VecDeque::new())),
         })
         .invoke_handler(tauri::generate_handler![
             start_basalt,
@@ -104,6 +107,28 @@ struct TunnelState {
 struct AppState {
     basalt: Arc<Mutex<BasaltState>>,
     tunnel: Arc<Mutex<TunnelState>>,
+    stderr_buffer: Arc<Mutex<VecDeque<String>>>,
+}
+
+/// Spawn a task to drain child stderr to eprintln (redacted) and ring buffer (cap 200).
+fn spawn_stderr_drain(child: &mut Child, app: Option<AppHandle>, buffer: Arc<Mutex<VecDeque<String>>>) {
+    if let Some(stderr) = child.stderr.take() {
+        let reader = BufReader::new(stderr).lines();
+        tokio::spawn(async move {
+            let mut lines = reader;
+            // Patterns to redact in logs: passwords, tokens, keys, IPs, paths
+            let redact = regex::Regex::new(r"(?i)(password|passwd|token|secret|key|auth|bearer)[\s=:]+[^\s]+|[\w.-]+@[\w.-]+:\d+|(\d{1,3}\.){3}\d{1,3}").unwrap();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let redacted = redact.replace_all(&line, "[REDACTED]");
+                eprintln!("{}", redacted);
+                let mut buf = buffer.lock().unwrap();
+                buf.push_back(line); // store original for debugging if needed
+                if buf.len() > 200 {
+                    buf.pop_front();
+                }
+            }
+        });
+    }
 }
 
 #[tauri::command]
@@ -111,6 +136,26 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
     let config = load_config();
     let (exe, config_dir) = resolve_basalt_launch(&config);
     let config_dir = config_dir.as_deref();
+
+    // Validate basalt_url before any request (SSRF mitigation)
+    let url = config
+        .get("basalt_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http://127.0.0.1:8080/health");
+    validate_basalt_url(url)?;
+
+    // Health check BEFORE spawn: if external basalt is healthy, reject double-start
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let healthy = matches!(client.get(url).send().await, Ok(resp) if resp.status().is_success());
+    if healthy {
+        return Err(format!("Basalt уже отвечает на {}: запущен вне приложения, сначала остановите его", url));
+    }
+
+    let args = build_basalt_args(&config);
 
     let mut basalt = state.basalt.lock().unwrap();
 
@@ -121,15 +166,19 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
     basalt.manually_stopped = false;
 
     let mut cmd = Command::new(&exe);
-    cmd.stdout(std::process::Stdio::piped())
+    cmd.args(&args)
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     if let Some(dir) = config_dir {
         cmd.current_dir(dir);
     }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Не удалось запустить Basalt ({}): {}", exe, e))?;
+
+    // Drain stderr to eprintln + ring buffer
+    spawn_stderr_drain(&mut child, Some(app.clone()), state.stderr_buffer.clone());
 
     let pid = child.id();
     basalt.child = Some(child);
@@ -143,6 +192,8 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
     let app_clone = app.clone();
     let restart_exe = exe.clone();
     let restart_dir = config_dir.map(String::from);
+    let restart_args = args.clone();
+    let restart_buffer = state.stderr_buffer.clone();
 
     tokio::spawn(async move {
         let mut child = {
@@ -196,14 +247,16 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
                 tokio::time::sleep(Duration::from_secs(delay)).await;
 
                 let mut restart_cmd = Command::new(&restart_exe);
-                restart_cmd.stdout(std::process::Stdio::piped())
+                restart_cmd.args(&restart_args)
+                    .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::piped());
                 if let Some(dir) = &restart_dir {
                     restart_cmd.current_dir(dir);
                 }
                 match restart_cmd.spawn()
                 {
-                    Ok(new_child) => {
+                    Ok(mut new_child) => {
+                        spawn_stderr_drain(&mut new_child, Some(app_clone.clone()), restart_buffer.clone());
                         let mut b = basalt_clone.lock().unwrap();
                         b.child = Some(new_child);
                         b.started_at = Some(Instant::now());
@@ -247,10 +300,54 @@ async fn stop_basalt(state: State<'_, AppState>) -> Result<String, String> {
     }
 }
 
+/// Validate basalt_url allows only localhost/127.0.0.1/::1 or private ranges per RFC1918/RFC4193.
+/// Blocks non-HTTP(S) schemes and non-local hosts in production.
+fn validate_basalt_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid URL: {}", e))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("basalt_url must use http or https, got {}", scheme));
+    }
+    // Host must be localhost/127.0.0.1/::1 or private range (10/8, 172.16/12, 192.168/16, fc00::/7)
+    let host = parsed.host_str().ok_or("URL missing host")?;
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
+        return Ok(());
+    }
+    // Check private IPv4 ranges
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let octets = ip.octets();
+        if octets[0] == 10
+            || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+            || (octets[0] == 192 && octets[1] == 168) {
+            return Ok(());
+        }
+    }
+    // Check private IPv6 (ULA fc00::/7)
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        let segments = ip.segments();
+        if (segments[0] & 0xfe00) == 0xfc00 {
+            return Ok(());
+        }
+    }
+    Err(format!("basalt_url host '{}' not allowed (only localhost or private ranges)", host))
+}
+
+async fn basalt_health_ok(url: &str) -> bool {
+    if validate_basalt_url(url).is_err() {
+        return false;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build();
+    match client {
+        Ok(client) => matches!(client.get(url).send().await, Ok(resp) if resp.status().is_success()),
+        Err(_) => false,
+    }
+}
+
 #[tauri::command]
 async fn get_basalt_status(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    // Status is driven by the health check, not by who spawned the process:
-    // the user may run basalt-server from their own scripts.
+    // Status distinguishes spawned vs external via health check.
     let _ = app;
     let config = load_config();
     let url = config
@@ -260,14 +357,10 @@ async fn get_basalt_status(app: AppHandle, state: State<'_, AppState>) -> Result
         .unwrap_or("http://127.0.0.1:8080/health");
 
     let spawned = state.basalt.lock().unwrap().child.is_some();
+    let health_ok = basalt_health_ok(url).await;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    match client.get(url).send().await {
-        Ok(resp) if resp.status().is_success() => {
+    match (spawned, health_ok) {
+        (true, true) => {
             let uptime = state
                 .basalt
                 .lock()
@@ -277,8 +370,9 @@ async fn get_basalt_status(app: AppHandle, state: State<'_, AppState>) -> Result
                 .unwrap_or(0);
             Ok(format!("online:{}s", uptime))
         }
-        _ if spawned => Ok("offline:0s".to_string()),
-        _ => Ok("stopped".to_string()),
+        (false, true) => Ok("online-ext:0s".to_string()),
+        (true, false) => Ok("offline:0s".to_string()),
+        (false, false) => Ok("stopped".to_string()),
     }
 }
 
@@ -330,12 +424,14 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
             "--",
         ])
         .arg(host)
-        .stdout(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Не удалось запустить ssh: {}", e))?;
+
+    spawn_stderr_drain(&mut child, Some(app.clone()), state.stderr_buffer.clone());
 
     let pid = child.id();
     tunnel.child = Some(child);
@@ -346,6 +442,7 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
     // Bounded attempts + visible failure event, no silent infinite loop.
     let tunnel_clone = Arc::clone(&state.tunnel);
     let app_clone = app.clone();
+    let supervisor_buffer = state.stderr_buffer.clone();
     tokio::spawn(async move {
         let mut attempts: u32 = 0;
         loop {
@@ -403,11 +500,12 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
                 .args(["-N", "-T", "-p", &port.to_string()])
                 .args(["-o", "BatchMode=yes", "-o", &format!("ServerAliveInterval={}", keepalive), "-o", "ServerAliveCountMax=3", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new", "-R", &remote, "--"])
                 .arg(&host)
-                .stdout(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
                 .spawn();
             match new_child {
-                Ok(c) => {
+                Ok(mut c) => {
+                    spawn_stderr_drain(&mut c, Some(app_clone.clone()), supervisor_buffer.clone());
                     let mut guard = tunnel_clone.lock().unwrap();
                     guard.child = Some(c);
                     break; // back to polling; reset attempts on success below
@@ -530,6 +628,7 @@ pub struct DownloadProgress {
     pub downloaded: u64,
     pub total: u64,
     pub percent: f64,
+    pub file_name: String,
 }
 
 fn family_key(id: &str, tags: &[serde_json::Value]) -> String {
@@ -804,19 +903,18 @@ async fn download_model(app: AppHandle, model_id: String) -> Result<String, Stri
                 .map_err(|e| format!("Write error: {}", e))?;
             downloaded += chunk.len() as u64;
 
-            if total > 0 {
-                let percent = (downloaded as f64 / total as f64) * 100.0;
-                app.emit(
-                    "download-progress",
-                    DownloadProgress {
-                        model_id: model_id.clone(),
-                        downloaded,
-                        total,
-                        percent,
-                    },
-                )
-                .ok();
-            }
+            let percent = if total > 0 { (downloaded as f64 / total as f64) * 100.0 } else { 0.0 };
+            app.emit(
+                "download-progress",
+                DownloadProgress {
+                    model_id: model_id.clone(),
+                    downloaded,
+                    total,
+                    percent,
+                    file_name: file_name.clone(),
+                },
+            )
+            .ok();
         }
         Ok(())
     }.await;
@@ -831,11 +929,30 @@ async fn download_model(app: AppHandle, model_id: String) -> Result<String, Stri
     std::fs::rename(&part_path, &file_path)
         .map_err(|e| format!("Failed to finalize file: {}", e))?;
 
+    // Final event: must contain file_name (frontend reads it on completion)
+    app.emit(
+        "download-progress",
+        DownloadProgress {
+            model_id: model_id.clone(),
+            downloaded,
+            total: downloaded.max(total),
+            percent: 100.0,
+            file_name: file_name.clone(),
+        },
+    )
+    .ok();
+
     Ok(format!("Model downloaded to {:?}", file_path))
 }
 
+#[derive(Serialize, Clone)]
+pub struct LocalModelInfo {
+    pub name: String,
+    pub size_bytes: u64,
+}
+
 #[tauri::command]
-fn list_local_models() -> Result<Vec<String>, String> {
+fn list_local_models() -> Result<Vec<LocalModelInfo>, String> {
     let models_dir = dirs::download_dir()
         .ok_or("Could not find downloads directory")?
         .join("basalt-models");
@@ -844,16 +961,20 @@ fn list_local_models() -> Result<Vec<String>, String> {
         return Ok(vec![]);
     }
 
-    let models: Vec<String> = std::fs::read_dir(&models_dir)
+    let models: Vec<LocalModelInfo> = std::fs::read_dir(&models_dir)
         .map_err(|e| format!("Failed to read models dir: {}", e))?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("gguf") {
-                path.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string())
-            } else {
-                None
+            if !path.is_file() {
+                return None;
             }
+            if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
+                return None;
+            }
+            let name = path.file_stem().and_then(|s| s.to_str())?.to_string();
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            Some(LocalModelInfo { name, size_bytes })
         })
         .collect();
 
@@ -889,20 +1010,64 @@ fn resolve_basalt_launch(config: &serde_json::Value) -> (String, Option<String>)
     (exe, dir)
 }
 
+/// Split basalt_extra_args by whitespace. Empty/none -> empty vec.
+fn build_basalt_args(config: &serde_json::Value) -> Vec<String> {
+    config
+        .get("basalt_extra_args")
+        .and_then(|v| v.as_str())
+        .map(|s| s.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
 fn load_config() -> serde_json::Value {
-    config_path()
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
+    let Some(path) = config_path().ok() else { return serde_json::json!({}) };
+    let Ok(content) = std::fs::read_to_string(&path) else { return serde_json::json!({}) };
+    match serde_json::from_str(&content) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("load_config: parse error in {}: {}", path.display(), e);
+            serde_json::json!({})
+        }
+    }
 }
 
 fn save_config(config: &serde_json::Value) -> Result<(), String> {
     let path = config_path()?;
     std::fs::create_dir_all(path.parent().unwrap())
         .map_err(|e| format!("Failed to create config dir: {}", e))?;
+    // If existing file is unparseable, back it up before overwriting.
+    if path.exists() {
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            if serde_json::from_str::<serde_json::Value>(&existing).is_err() {
+                let bak = path.with_extension("json.bak");
+                let _ = std::fs::copy(&path, &bak);
+                eprintln!("save_config: backed up corrupted {} to {}", path.display(), bak.display());
+            }
+        }
+    }
     std::fs::write(&path, serde_json::to_string_pretty(config).unwrap())
         .map_err(|e| format!("Failed to write config: {}", e))?;
+    Ok(())
+}
+
+fn merge_settings(config: &mut serde_json::Value, settings: serde_json::Value) {
+    if let serde_json::Value::Object(map) = settings {
+        for (k, v) in map {
+            config[k] = v;
+        }
+    }
+}
+
+fn validate_keepalive(config: &serde_json::Value) -> Result<(), String> {
+    let Some(keepalive) = config.get("tunnel").and_then(|t| t.get("keepalive_secs")) else {
+        return Ok(());
+    };
+    let Some(secs) = keepalive.as_u64() else {
+        return Err("Некорректное значение keepalive_secs: ожидалось целое число от 0 до 3600".to_string());
+    };
+    if secs > 3600 {
+        return Err(format!("Некорректное значение keepalive_secs: {} (должно быть от 0 до 3600)", secs));
+    }
     Ok(())
 }
 
@@ -912,14 +1077,35 @@ fn get_settings() -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-fn save_settings(settings: serde_json::Value) -> Result<(), String> {
-    // Merge, not replace: keep selected_model etc.
-    let mut config = load_config();
-    if let serde_json::Value::Object(map) = settings {
-        for (k, v) in map {
-            config[k] = v;
+fn save_settings(app: AppHandle, settings: serde_json::Value) -> Result<(), String> {
+    // Check for corrupted source before loading.
+    // Decision: do not fail save on corrupted source. Back up to .bak, eprintln, emit
+    // "config-corrupted", and continue with {} as base + merge. This preserves
+    // the corrupted file for recovery while letting the user save fresh settings.
+    let mut config = serde_json::json!({});
+    if let Ok(path) = config_path() {
+        if path.exists() {
+            match std::fs::read_to_string(&path) {
+                Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
+                    Ok(v) => config = v,
+                    Err(e) => {
+                        eprintln!("save_settings: corrupted config {}: {}", path.display(), e);
+                        let bak = path.with_extension("json.bak");
+                        let _ = std::fs::copy(&path, &bak);
+                        app.emit("config-corrupted", format!("Конфиг повреждён: {}. Резервная копия: {}", path.display(), bak.display())).ok();
+                        config = serde_json::json!({});
+                    }
+                },
+                Err(_) => {}
+            }
         }
     }
+
+    // Merge, not replace: keep selected_model etc. Empty strings are written
+    // as-is (loaded=true on frontend means user explicitly cleared a field;
+    // resolution to default happens at read time, not here).
+    merge_settings(&mut config, settings);
+
     // Validate tunnel fields at save time, not at start time.
     if let Some(t) = config.get("tunnel").and_then(|t| t.as_object()) {
         if let Some(spec) = t.get("remote_spec").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
@@ -929,6 +1115,8 @@ fn save_settings(settings: serde_json::Value) -> Result<(), String> {
             validate_port(port)?;
         }
     }
+    validate_keepalive(&config)?;
+
     save_config(&config)
 }
 
@@ -1128,5 +1316,55 @@ Host other
         assert_eq!(resolve_basalt_launch(&serde_json::json!({})), ("basalt-server".to_string(), None));
         assert_eq!(resolve_basalt_launch(&serde_json::json!({"basalt_path": ""})), ("basalt-server".to_string(), None));
         assert_eq!(resolve_basalt_launch(&serde_json::json!({"basalt_path": "x"})), ("x".to_string(), None));
+    }
+
+    #[test]
+    fn build_basalt_args_empty() {
+        assert!(build_basalt_args(&serde_json::json!({})).is_empty());
+        assert!(build_basalt_args(&serde_json::json!({"basalt_extra_args": ""})).is_empty());
+    }
+
+    #[test]
+    fn build_basalt_args_multiple() {
+        let cfg = serde_json::json!({"basalt_extra_args": "--ctx-size 8192 --threads 8"});
+        assert_eq!(build_basalt_args(&cfg), vec!["--ctx-size", "8192", "--threads", "8"]);
+    }
+
+    #[test]
+    fn build_basalt_args_extra_whitespace() {
+        let cfg = serde_json::json!({"basalt_extra_args": "  --a 1   --b 2  "});
+        assert_eq!(build_basalt_args(&cfg), vec!["--a", "1", "--b", "2"]);
+    }
+
+    #[test]
+    fn validate_keepalive_ok() {
+        assert!(validate_keepalive(&serde_json::json!({"tunnel": {"keepalive_secs": 30}})).is_ok());
+        assert!(validate_keepalive(&serde_json::json!({"tunnel": {"keepalive_secs": 0}})).is_ok());
+        assert!(validate_keepalive(&serde_json::json!({"tunnel": {"keepalive_secs": 3600}})).is_ok());
+        assert!(validate_keepalive(&serde_json::json!({})).is_ok());
+    }
+
+    #[test]
+    fn validate_keepalive_rejects_bad() {
+        assert!(validate_keepalive(&serde_json::json!({"tunnel": {"keepalive_secs": 3601}})).is_err());
+        assert!(validate_keepalive(&serde_json::json!({"tunnel": {"keepalive_secs": -1}})).is_err());
+        assert!(validate_keepalive(&serde_json::json!({"tunnel": {"keepalive_secs": "abc"}})).is_err());
+    }
+
+    #[test]
+    fn merge_settings_empty_string_dirty_key() {
+        let mut config = serde_json::json!({"basalt_path": "/old", "selected_model": "m1"});
+        merge_settings(&mut config, serde_json::json!({"basalt_path": ""}));
+        assert_eq!(config["basalt_path"], "");
+        assert_eq!(config["selected_model"], "m1");
+    }
+
+    #[test]
+    fn merge_settings_extra_args() {
+        let mut config = serde_json::json!({"basalt_path": "/old", "selected_model": "m1"});
+        merge_settings(&mut config, serde_json::json!({"basalt_extra_args": "--ctx-size 8192"}));
+        assert_eq!(config["basalt_extra_args"], "--ctx-size 8192");
+        assert_eq!(config["basalt_path"], "/old");
+        assert_eq!(config["selected_model"], "m1");
     }
 }
