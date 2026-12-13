@@ -22,4 +22,6 @@ Thumbs.db
 
 # Logs
 *.log
-npm-debug.log*
+npm-debug.log*updater-key.pem
+
+updater-key.pem

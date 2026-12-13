@@ -9,6 +9,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState {
             basalt: Arc::new(Mutex::new(BasaltState::default())),
             tunnel: Arc::new(Mutex::new(TunnelState::default())),
@@ -26,6 +27,7 @@ pub fn run() {
             list_local_models,
             select_model,
             get_selected_model,
+            check_update,
         ])
         .setup(|app| {
             // Create tray menu
@@ -297,6 +299,32 @@ fn update_tray_icon(app: &AppHandle, icon_name: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+// ==================== Auto-update ====================
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    match updater.check().await.map_err(|e| e.to_string())? {
+        Some(update) => {
+            let version = update.version.clone();
+            let current = update.current_version.clone();
+
+            update
+                .download_and_install(|_, _| {}, || {})
+                .await
+                .map_err(|e| e.to_string())?;
+
+            Ok(Some(format!(
+                "Обновление {} -> {} установлено, приложение перезапустится",
+                current, version
+            )))
+        }
+        None => Ok(None),
+    }
 }
 // ==================== Model Management ====================
 
