@@ -1,89 +1,118 @@
 # Basalt Manager
 
-Desktop приложение для управления Basalt сервером с системным треем, автоматическим перезапуском и выбором моделей.
+Desktop приложение (Tauri v2) для управления Basalt сервером: запуск/остановка, health-check, авто-перезапуск при падении, universal reverse SSH туннель, браузер моделей HuggingFace и auto-updater. Версия: 0.2.1.
 
 ## Возможности
 
-- **Basalt Server Management**: запуск/остановка, авто-перезапуск при падении
-- **9Router Tunnel**: управление туннелем для доступа к локальной qwen4
-- **Model Management**: поиск моделей через HuggingFace, скачивание, выбор активной
-- **System Tray**: цветные иконки статуса (зелёный/красный/жёлтый)
-- **Hide to Tray**: сворачивание в трей при закрытии окна
+- **Basalt Server**: запуск/остановка (`basalt_path`, `basalt_config_dir` из config), авто-перезапуск с exponential backoff, отличие manual stop от crash
+- **Health check**: статус Basalt определяется HTTP GET на `basalt_url` (по умолчанию `http://127.0.0.1:8080/health`), а не тем, кто запустил процесс. Работает и для сервера, запущенного извне
+- **Reverse SSH tunnel**: universal (`ssh -N -T -R <remote_spec>`), настраивается через UI, не привязан к конкретному remote-сервису (9Router и т.п. — лишь примеры remote spec)
+- **Model Management**: поиск и grouped-браузер GGUF-моделей через HuggingFace API, скачивание с прогрессом, выбор локальной модели
+- **Auto-updater**: `tauri-plugin-updater`, проверяет `latest.json` в GitHub releases, установка по кнопке
+- **Settings UI**: `basalt_path`, `basalt_config_dir`, `basalt_url`, параметры туннеля, выбор хоста из `~/.ssh/config`
+- **System Tray**: иконки статуса (running/stopped/restarting), hide-to-tray
+- **UI**: табы Сервер / Модели / Настройки, polling статуса каждые 3с
 
-## Технологии
+## Конфигурация
 
-- **Backend**: Rust + Tauri v2 (tray-icon feature)
-- **Frontend**: React 18 + TypeScript + Vite 6
-- **UI**: Tailwind CSS v4 + design tokens (DTCG формат)
-- **Process Management**: tokio::process
-- **HTTP Client**: reqwest (HuggingFace API)
+Файл: `<config_dir>/basalt-manager/config.json` (`dirs::config_dir()`).
+
+| Поле | Тип | По умолчанию | Назначение |
+|---|---|---|---|
+| `basalt_path` | string | `basalt-server` | Путь/имя исполняемого файла Basalt |
+| `basalt_config_dir` | string | (none) | Рабочая директория процесса Basalt |
+| `basalt_url` | string | `http://127.0.0.1:8080/health` | URL health check |
+| `selected_model` | string | (none) | Выбранная локальная модель |
+| `tunnel.ssh_host` | string | (required) | `user@host` для reverse SSH |
+| `tunnel.ssh_port` | number | 22 | SSH порт |
+| `tunnel.remote_spec` | string | (required) | `-R` spec: `remote_ip:remote_port:local_ip:local_port`, напр. `172.19.0.1:8090:127.0.0.1:8080` |
+| `tunnel.keepalive_secs` | number | 30 | `ServerAliveInterval` |
+
+Валидация `remote_spec` и `ssh_port` выполняется при сохранении (`save_settings`) и при запуске туннеля.
+
+## Health check
+
+`get_basalt_status` делает HTTP GET на `basalt_url` (timeout 3с):
+
+- успешный ответ (2xx) → `online:<uptime>s`
+- процесс запущен приложением, но не отвечает → `offline:0s`
+- процесс не запущен приложением → `stopped`
+
+Так статус корректен, даже если Basalt запущен пользователем из своего скрипта.
+
+## Auto-updater
+
+`check_update` использует `tauri-plugin-updater`: endpoint — `https://github.com/mytab0r/basalt-manager/releases/latest/download/latest.json`, подпись проверяется pubkey из `tauri.conf.json`. Если есть обновление — скачивает и устанавливает, затем перезапускает приложение. `createUpdaterArtifacts: true` в `tauri.conf.json`, так что release workflow генерирует updater-артефакты.
+
+## Tauri команды (17)
+
+### Process Management
+- `start_basalt()` — запустить Basalt (использует `basalt_path`, `basalt_config_dir`); авто-перезапуск при падении с exponential backoff (1с → 60с, до 10 попыток)
+- `stop_basalt()` — остановить (manual stop, без авто-перезапуска)
+- `get_basalt_status()` — health check → `online:<uptime>s` / `offline:0s` / `stopped`
+
+### Tunnel Management
+- `start_tunnel()` — запустить universal reverse SSH туннель из config (`tunnel.*`)
+- `stop_tunnel()` — остановить туннель
+- `get_tunnel_status()` — `running:<uptime>s` / `stopped`
+
+### Model Management
+- `browse_models(limit?)` — популярные GGUF-модели HuggingFace, сгруппированные по family (базовой модели)
+- `search_models(query, limit?)` — поиск моделей (фильтр GGUF, т.к. Basalt работает на llama.cpp)
+- `get_model_info(model_id)` — информация о модели
+- `download_model(model_id)` — скачать GGUF: выбирает largest файл из siblings репо, пишет в `.part` и переименовывает по успеху; прогресс через event
+- `list_local_models()` — локальные `.gguf` из `~/Downloads/basalt-models/`
+- `select_model(model_id)` — выбрать активную модель
+- `get_selected_model()` — текущая выбранная модель
+
+### Settings
+- `get_settings()` — весь config.json
+- `save_settings(settings)` — merge (не replace) в config, с валидацией tunnel-полей
+- `list_ssh_hosts()` — хосты из `~/.ssh/config` (name/host/port/user)
+
+### Update
+- `check_update()` — проверить и установить обновление
+
+## Frontend Events
+
+- `basalt-crashed` — процесс упал (не manual stop), идёт авто-перезапуск
+- `basalt-restarted` — авто-перезапуск удался
+- `basalt-restart-failed` — исчерпаны попытки авто-перезапуска
+- `tunnel-restarting` — туннель упал, перезапуск через 10 секунд
+- `tunnel-restart-failed` — туннель не восстановился (10 попыток)
+- `download-progress` — `{model_id, downloaded, total, percent}`
 
 ## Структура проекта
 
 ```
 basalt-manager/
 ├── src/                    # React frontend
-│   ├── App.tsx            # Главный UI (карточки статусов + модели)
+│   ├── App.tsx            # UI: табы Сервер/Модели/Настройки
 │   ├── main.tsx           # Entry point
 │   ├── index.css          # Tailwind + tokens
 │   ├── tokens.css         # Design tokens (generated from tokens/*.json)
-│   ├── components/ui/     # UI primitives (Button, Card, Badge, Separator)
+│   ├── components/ui/     # UI primitives (Button, Badge)
 │   └── lib/utils.ts       # cn() helper
 ├── src-tauri/             # Rust backend
 │   ├── src/
-│   │   ├── lib.rs        # Tauri commands (process + model management)
+│   │   ├── lib.rs        # Tauri commands (process, tunnel, models, settings, updater)
 │   │   └── main.rs       # Entry point
-│   ├── Cargo.toml        # Rust dependencies
-│   ├── tauri.conf.json   # Tauri config (window, tray)
+│   ├── Cargo.toml
+│   ├── tauri.conf.json   # Window, tray, updater endpoint
 │   ├── capabilities/     # Permissions
 │   └── icons/            # App icons + tray icons (3 цвета)
 ├── tokens/               # Design tokens source (DTCG JSON)
-│   ├── colors.json
-│   ├── typography.json
-│   ├── spacing.json
-│   └── ...
 ├── scripts/              # Build/lint scripts (from ux-ui-agent-skills)
-│   ├── build_tokens.mjs
-│   ├── lint_hardcodes.py
-│   ├── check_no_emoji.py
-│   └── setup-dev-env.sh  # Dev environment setup
 ├── .github/
 │   ├── workflows/        # CI/CD (check, lint, release)
-│   ├── dependabot.yml    # Dependency updates
-│   └── ISSUE_TEMPLATE/   # Issue templates
+│   ├── dependabot.yml
+│   └── ISSUE_TEMPLATE/
 ├── docs/
 │   └── spec-flow.md      # Spec-driven development workflow
+├── README.md             # этот файл
+├── STATUS.md             # текущее состояние (готово/TODO/известные проблемы)
 └── package.json
 ```
-
-## Команды
-
-### Backend (Rust)
-
-#### Process Management
-- `start_basalt()` — запустить Basalt сервер
-- `stop_basalt()` — остановить Basalt сервер
-- `get_basalt_status()` — получить статус + uptime
-
-#### Tunnel Management
-- `start_tunnel()` — запустить 9Router туннель
-- `stop_tunnel()` — остановить туннель
-- `get_tunnel_status()` — получить статус туннеля
-
-#### Model Management
-- `search_models(query)` — поиск моделей через HuggingFace API
-- `get_model_info(model_id)` — информация о модели
-- `download_model(model_id)` — скачать модель с прогрессом
-- `list_local_models()` — список скачанных моделей
-- `select_model(model_id)` — выбрать активную модель
-- `get_selected_model()` — текущая выбранная модель
-
-### Frontend Events
-
-- `basalt-crashed` — сервер упал (не manual stop)
-- `basalt-restarted` — авто-перезапуск successful
-- `basalt-restart-failed` — авто-перезапуск не удался
-- `download-progress` — прогресс скачивания модели
 
 ## Development
 
@@ -96,7 +125,6 @@ basalt-manager/
 ### Setup
 
 ```bash
-# Clone repo
 git clone https://github.com/mytab0r/basalt-manager
 cd basalt-manager
 
@@ -120,6 +148,12 @@ npm run tauri dev
 npm run tauri build
 ```
 
+### Tests
+
+```bash
+cd src-tauri && cargo test   # validate_remote_spec, family_key, parse_ssh_config
+```
+
 ## Design System
 
 Проект использует **design tokens** (DTCG формат) из `tokens/*.json`:
@@ -135,20 +169,14 @@ npm run tauri build
 ### Token Build
 
 ```bash
-# Generate CSS variables from tokens/*.json
 node scripts/build_tokens.mjs --in=tokens --out=src/tokens.css
 ```
 
 ### Lint
 
 ```bash
-# Check for hardcoded values (should use tokens)
 python scripts/lint_hardcodes.py src/
-
-# Check for emoji (should use lucide icons)
 python scripts/check_no_emoji.py src/
-
-# Validate tokens
 python scripts/validate_tokens.py tokens/
 ```
 
@@ -171,25 +199,11 @@ python scripts/validate_tokens.py tokens/
 ### Workflows
 
 - **ci.yml**: type check, build, lint, test (на push/PR)
-- **release.yml**: build Tauri app для всех платформ (на tag v*)
+- **release.yml**: build Tauri app для всех платформ (на tag v*), генерирует updater-артефакты + `latest.json`
 
 ### Dependabot
 
 Еженедельные PR для обновления зависимостей (npm, cargo, github-actions).
-
-## Документация
-
-- **README.md** — этот файл (что делает проект, как запустить)
-- **STATUS.md** — текущее состояние (готово/TODO/блокеры)
-- **docs/spec-flow.md** — spec-driven workflow
-- **docs/specs/** — exported specs (через `/spec-export`)
-- **Wiki** — синхронизируется с docs/ автоматически
-
-### Documentation Maintenance
-
-Использовать **librarian** agent для поддержания дока в актуальном состоянии:
-- Триггер: после merge критичного PR
-- Действие: проверить README/STATUS/docs, обновить если устарели
 
 ## Troubleshooting
 

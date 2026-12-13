@@ -109,15 +109,8 @@ struct AppState {
 #[tauri::command]
 async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
     let config = load_config();
-    let exe = config
-        .get("basalt_path")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("basalt-server");
-    let config_dir = config
-        .get("basalt_config_dir")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
+    let (exe, config_dir) = resolve_basalt_launch(&config);
+    let config_dir = config_dir.as_deref();
 
     let mut basalt = state.basalt.lock().unwrap();
 
@@ -127,7 +120,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
 
     basalt.manually_stopped = false;
 
-    let mut cmd = Command::new(exe);
+    let mut cmd = Command::new(&exe);
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     if let Some(dir) = config_dir {
@@ -148,6 +141,8 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
     // Monitor process in background
     let basalt_clone = Arc::clone(&state.basalt);
     let app_clone = app.clone();
+    let restart_exe = exe.clone();
+    let restart_dir = config_dir.map(String::from);
 
     tokio::spawn(async move {
         let mut child = {
@@ -200,10 +195,13 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
             while attempts < 10 {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
 
-                match Command::new("basalt-server")
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
+                let mut restart_cmd = Command::new(&restart_exe);
+                restart_cmd.stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                if let Some(dir) = &restart_dir {
+                    restart_cmd.current_dir(dir);
+                }
+                match restart_cmd.spawn()
                 {
                     Ok(new_child) => {
                         let mut b = basalt_clone.lock().unwrap();
@@ -394,10 +392,16 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
             if host.is_empty() || remote.is_empty() {
                 break;
             }
+            let keepalive = config.get("tunnel").and_then(|t| t.get("keepalive_secs")).and_then(|v| v.as_u64()).unwrap_or(30);
+            if let Err(e) = validate_remote_spec(&remote).and_then(|_| validate_port(port)) {
+                eprintln!("Tunnel relaunch aborted: {}", e);
+                app_clone.emit("tunnel-restart-failed", format!("Неверная конфигурация туннеля: {}", e)).ok();
+                break;
+            }
             let mut cmd = Command::new("ssh");
             let new_child = cmd
                 .args(["-N", "-T", "-p", &port.to_string()])
-                .args(["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new", "-R", &remote, "--"])
+                .args(["-o", "BatchMode=yes", "-o", &format!("ServerAliveInterval={}", keepalive), "-o", "ServerAliveCountMax=3", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new", "-R", &remote, "--"])
                 .arg(&host)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -879,6 +883,12 @@ fn config_path() -> Result<std::path::PathBuf, String> {
         .map(|d| d.join("basalt-manager").join("config.json"))
 }
 
+fn resolve_basalt_launch(config: &serde_json::Value) -> (String, Option<String>) {
+    let exe = config.get("basalt_path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("basalt-server").to_string();
+    let dir = config.get("basalt_config_dir").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+    (exe, dir)
+}
+
 fn load_config() -> serde_json::Value {
     config_path()
         .ok()
@@ -1105,5 +1115,18 @@ Host other
     #[test]
     fn parse_ssh_config_empty() {
         assert!(parse_ssh_config("").is_empty());
+    }
+
+    #[test]
+    fn resolve_basalt_launch_uses_custom_path() {
+        let cfg = serde_json::json!({"basalt_path": "/custom/basalt-server", "basalt_config_dir": "/custom/dir"});
+        assert_eq!(resolve_basalt_launch(&cfg), ("/custom/basalt-server".to_string(), Some("/custom/dir".to_string())));
+    }
+
+    #[test]
+    fn resolve_basalt_launch_defaults() {
+        assert_eq!(resolve_basalt_launch(&serde_json::json!({})), ("basalt-server".to_string(), None));
+        assert_eq!(resolve_basalt_launch(&serde_json::json!({"basalt_path": ""})), ("basalt-server".to_string(), None));
+        assert_eq!(resolve_basalt_launch(&serde_json::json!({"basalt_path": "x"})), ("x".to_string(), None));
     }
 }

@@ -1,80 +1,45 @@
-# Basalt Manager
+# Basalt Manager: статус
 
-Tauri v2 desktop приложение для управления Basalt сервером с системным треем и автоматическим перезапуском.
+Версия: 0.2.1. Tauri v2 desktop приложение: управление Basalt сервером (launch, health-check, авто-перезапуск), universal reverse SSH туннель, браузер моделей HuggingFace, auto-updater.
 
-## Что реализовано
+## Реализовано
 
-✅ **Backend (Rust)** — [src-tauri/src/lib.rs](src-tauri/src/lib.rs)
-- Tauri v2 + системный трей с цветными иконками статусов
-- Process management: запуск/остановка Basalt и 9Router туннеля
-- Отличие manual stop от crash (`manually_stopped` флаг)
-- Авто-перезапуск при падении с exponential backoff (1s → 2s → ... → 60s, до 10 попыток)
-- Смена иконки трея по статусу: `tray-running.ico` / `tray-stopped.ico` / `tray-restarting.ico`
-- Hide-to-tray: закрытие окна скрывает его, а не завершает приложение
-- Events во frontend: `basalt-crashed`, `basalt-restarted`, `basalt-restart-failed`
+### Backend (Rust, src-tauri/src/lib.rs)
 
-✅ **Frontend (React + TypeScript)**
-- Tailwind CSS v4 + UI компоненты (Button, Card, Badge, Separator) в стиле shadcn/ui
-- Карточки статусов Basalt и туннеля с uptime
-- Polling статуса каждые 2с + слушатель crash-событий
-- `npm run build` — собирается без ошибок ✅
+- 17 Tauri команд: start_basalt, stop_basalt, get_basalt_status, start_tunnel, stop_tunnel, get_tunnel_status, browse_models, search_models, get_model_info, download_model, list_local_models, select_model, get_selected_model, check_update, get_settings, save_settings, list_ssh_hosts
+- Basalt launch из config: `basalt_path`, `basalt_config_dir`, `basalt_url` (Settings UI, вкладка «Настройки»)
+- Health check: `get_basalt_status` делает HTTP GET на `basalt_url`, возвращает `online:<uptime>s` / `offline:0s` / `stopped`; работает для Basalt, запущенного извне
+- Auto-restart при падении: exponential backoff (1с → 60с, до 10 попыток), флаг `manually_stopped` отличает crash от ручной остановки
+- Events: `basalt-crashed`, `basalt-restarted`, `basalt-restart-failed`
+- Universal reverse SSH tunnel: `ssh -N -T -R <remote_spec>` из config (`tunnel.ssh_host`, `tunnel.ssh_port`, `tunnel.remote_spec`, `tunnel.keepalive_secs`); валидация remote_spec и порта при сохранении и запуске; supervisor перезапуска при обрыве (10 попыток, events `tunnel-restarting`, `tunnel-restart-failed`). Не привязан к 9Router — любой remote spec
+- SSH tunnel profiles: выбор хоста из `~/.ssh/config` через `list_ssh_hosts` (name/host/port/user), подстановка user@host и порта
+- Auto-updater: `check_update` + `tauri-plugin-updater`, endpoint `latest.json` в GitHub releases, pubkey в `tauri.conf.json`, `createUpdaterArtifacts: true`
+- Модели: `browse_models` (grouping по family через `base_model:` тег), `search_models` (GGUF-фильтр), `download_model` (largest GGUF из siblings, запись в `.part` → rename, event `download-progress`), `list_local_models` из `~/Downloads/basalt-models/`
+- Settings: `get_settings`/`save_settings` (merge, не replace), файл `<config_dir>/basalt-manager/config.json`, валидация tunnel-полей при сохранении
+- Системный трей: иконки running/stopped/restarting, hide-to-tray
+- Юнит-тесты в lib.rs: `validate_remote_spec`, `validate_port`, `family_key`, `parse_ssh_config`
 
-✅ **Иконки трея** — сгенерированы PIL: зелёная/красная/жёлтая точка, multi-size .ico
+### Frontend (React + TypeScript)
 
-## Команды Backend
-
-- `start_basalt()` / `stop_basalt()` / `get_basalt_status()`
-- `start_tunnel()` / `stop_tunnel()` / `get_tunnel_status()`
-
-## ⚠️ Блокер сборки Rust
-
-На этой машине **невозможно собрать Rust-часть** — отсутствуют системные тулчейны:
-
-1. **MSVC**: нет Visual Studio Build Tools (нет `link.exe` от MSVC).
-   На PATH вместо него — GNU coreutils `link`, rustc падает с "extra operand".
-2. **GNU**: тулчейн `stable-x86_64-pc-windows-gnu` установлен неполно —
-   нет `crtend.o` и `liblto_plugin.dll`; gcc-линковка падает.
-3. **winget**: сеть недоступна (`InternetOpenUrl() failed 0x80072eff`) —
-   автоматическая установка VS Build Tools не прошла.
-
-### Решение (на машине с доступом в интернет)
-
-```powershell
-winget install --id Microsoft.VisualStudio.2022.BuildTools -h "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended" --accept-package-agreements --accept-source-agreements
-```
-
-Затем перезапустить терминал и:
-
-```powershell
-cd src-tauri; cargo check
-```
-
-Или альтернативно — полный MinGW-w64 (например, MSYS2) и `rustup override set stable-x86_64-pc-windows-gnu`.
-
-## Development
-
-```bash
-npm install          # выполнено, работает
-npm run build        # frontend собирается
-npm run tauri dev    # требует рабочий Rust-тулчейн (см. выше)
-```
+- Табы Server / Models / Settings; polling статусов каждые 3с
+- Settings UI: `basalt_path`, `basalt_config_dir` (с file picker), `basalt_url`, параметры туннеля, хосты из `~/.ssh/config`
+- Групповой браузер моделей (accordion по family), поиск, прогресс скачивания, локальные модели
+- `npm run build` собирается без ошибок
 
 ## TODO
 
-- [ ] Реальная команда запуска Basalt вместо плейсхолдера `Command::new("basalt-server")` — нужен путь к бинарю/сервису
-- [ ] Реальная команда туннеля 9Router (сейчас `echo` плейсхолдер)
-- [ ] System notifications при падении
-- [ ] Конфигурация (путь к Basalt, команда туннеля) через файл/настройки UI
-- [ ] OpenDesign: пакет `open-design-ui@0.0.1` существует (предрелиз от 2026-12-11): Button/IconButton/Slider + токены, peer `@base-ui/react ^1.7.0`. API минимален и не зрелый; текущие shadcn-style компоненты покрывают UI.
+- [ ] System notifications при падении Basalt/туннеля (трей есть, OS-уведомлений нет)
+- [ ] OpenDesign: пакет `open-design-ui@0.0.1` (предрелиз от 2026-12-11): Button/IconButton/Slider + токены, peer `@base-ui/react ^1.7.0`. API минимален и не зрелый; текущие shadcn-style компоненты покрывают UI
+- [ ] Живой тест автообновления на Windows: endpoint `latest.json` и установка не проверялись на реальной машине
 
-## Статус-иконки трея
 
-- 🟢 `tray-running.ico` — сервер работает
-- 🔴 `tray-stopped.ico` — остановлен (в т.ч. manual stop — не перезапускается)
-- 🟡 `tray-restarting.ico` — crashed, идёт авто-перезапуск
+## Сборка
 
-## Технологии
+`cargo check` работает. Блокера сборки Rust (отсутствовавший MSVC тулчейн на Windows-машине) больше нет.
 
-- **Rust**: Tauri v2 (tray-icon feature), tokio::process, serde
-- **TypeScript**: React 18, Vite 6, Tailwind CSS v4
-- **UI**: lucide-react, class-variance-authority, clsx, tailwind-merge
+```bash
+npm ci && npm run build
+cd src-tauri && cargo check && cargo test
+npm run tauri dev   # dev mode
+npm run tauri build # production build
+```
