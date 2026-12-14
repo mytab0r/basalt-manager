@@ -1,12 +1,12 @@
 # Basalt Manager: статус
 
-Версия: 0.2.5. Tauri v2 desktop приложение: управление Basalt сервером (launch, health-check, авто-перезапуск), universal reverse SSH туннель, браузер моделей HuggingFace, auto-updater.
+Версия: 0.2.6. Tauri v2 desktop приложение: управление Basalt сервером (launch, health-check, авто-перезапуск), universal reverse SSH туннель, браузер моделей HuggingFace, auto-updater.
 
 ## Реализовано
 
 ### Backend (Rust, src-tauri/src/lib.rs)
 
-- 21 Tauri команд: start_basalt(config), preview_basalt_launch, stop_basalt, get_basalt_status, start_tunnel, stop_tunnel, get_tunnel_status, browse_models, search_models, get_model_info, download_model, list_local_models, get_models_dir, select_model, get_selected_model, check_update, get_settings, save_settings, list_ssh_hosts, read_basalt_config, write_basalt_config
+- 24 Tauri команд: start_basalt(config), preview_basalt_launch, stop_basalt, get_basalt_status, start_tunnel, stop_tunnel, get_tunnel_status, browse_models, search_models, get_model_info, download_model, list_local_models, get_models_dir, select_model, get_selected_model, check_update, get_settings, save_settings, list_ssh_hosts, read_basalt_config, write_basalt_config
 - Basalt launch из config: `basalt_path`, `basalt_config_dir`, `basalt_url`, `basalt_extra_args` (Settings UI, вкладка «Настройки»); preview и запуск считаются одним `launch_config` из одного объекта настроек; свой парсер кавычек (без shlex)
 - Health check: `get_basalt_status` делает HTTP GET на `basalt_url`, возвращает `online:<uptime>s` / `offline:0s` / `stopped`; работает для Basalt, запущенного извне
 - Auto-restart при падении: exponential backoff (1с → 60с, до 10 попыток), флаг `manually_stopped` отличает crash от ручной остановки
@@ -44,3 +44,12 @@ cd src-tauri && cargo check && cargo test
 npm run tauri dev   # dev mode
 npm run tauri build # production build
 ```
+
+
+## Релиз 0.2.6 (round4-basalt-parity)
+- Модели: формат `.basalt` (не `.gguf`) во всех путях; HF каталог/поиск `filter=basalt`; выбор конкретного `.basalt` файла-кванта с размерами (`list_model_files`), скачивание без resume с атомарной финализацией `.old.<nanos>` и recovery sweep.
+- Запуск: `basalt_config_file` (effective config: поле > ручной `--config` > `<basalt_config_dir>/basalt_config.json`), `basalt_api_key` через `--api-key-file <config>/basalt-manager/run/api-key.<pid>` (0600/0700 Unix, cleanup), `basalt_env_path` (PATH-префикс), подкоманда `serve`, один `launch_config` для preview/spawn/restart, отказ `--model`/`--alias` при effective config.
+- Туннель: argv 1:1 со скриптом (`ssh_args`), `restart_delay_secs` 1..3600, `restart_max_attempts` 0 = без лимита, счётчик коротких сессий, session_id против гонки Stop+Start.
+- Логи: панель на вкладке Server, stdout+stderr Basalt и ssh, ring buffer 2000, `get_logs(sinceSeq)`/`clear_logs`, redaction секретов (включая URL-encoded).
+- Конфиг Basalt: вендоренная схема `src/data/basalt_config.schema.json` (sha256), 208 имён / 370 путей, отсутствующие ключи, добавление, enum/const/anyOf/multi-type/array контролы, RU_HINTS 30, append в `models[]`.
+- Проверено: cargo test 102 passed, npm run build, check_basalt_schema/config_helpers/status_parse, lint/no-emoji/no-select/hardcodes; Gate#1 PASS, Gate#2 critic PASS (recheck). Не проверено: живой Windows/Tauri прогон, process stub T-5/T-6/T-7, UI-прогон QA-3/QA-15.
