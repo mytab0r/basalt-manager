@@ -6,16 +6,11 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Listbox } from "@/components/ui/listbox";
 import { Tooltip } from "@/components/ui/tooltip";
+import { parseBasaltStatus, parseTunnelStatus, type StatusInfo } from "@/lib/status";
 import {
   Play, Square, AlertCircle, Search, Download,
   HardDrive, Cpu, ArrowUpCircle, Server, Network, FolderOpen, Sun, Moon, Settings as SettingsIcon, Info, X, ChevronDown, Loader2, RefreshCw
 } from "lucide-react";
-
-interface StatusInfo {
-  status: "stopped" | "online" | "offline" | "running" | "external";
-  uptime?: number;
-  isExternal?: boolean;
-}
 
 interface ModelInfo {
   id: string;
@@ -101,14 +96,6 @@ interface AppSettings {
 }
 
 type Tab = "server" | "models" | "settings";
-
-function parseStatus(s: string): StatusInfo {
-  if (s.startsWith("online-ext:")) return { status: "external", uptime: 0, isExternal: true };
-  if (s.startsWith("online:")) return { status: "online", uptime: parseInt(s.split(":")[1]) || 0 };
-  if (s.startsWith("offline:")) return { status: "offline", uptime: parseInt(s.split(":")[1]) || 0 };
-  if (s.startsWith("running:")) return { status: "online", uptime: parseInt(s.split(":")[1]) || 0 };
-  return { status: "stopped" };
-}
 
 function formatUptime(seconds: number): string {
   const h = Math.floor(seconds / 3600);
@@ -327,6 +314,8 @@ function App() {
   const [localScanError, setLocalScanError] = useState<string | null>(null);
   const [browseLoaded, setBrowseLoaded] = useState(false);
   const lastModelsDirRef = useRef<string | null>(null);
+  // Only the loaded/saved models_dir triggers a scan, never an unsaved keystroke.
+  const [appliedModelsDir, setAppliedModelsDir] = useState<string | null>(null);
 
   // Basalt config panel (REQ-basalt-010/015)
   const [configPath, setConfigPath] = useState("");
@@ -357,8 +346,8 @@ function App() {
         invoke<string>("get_basalt_status"),
         invoke<string>("get_tunnel_status"),
       ]);
-      setBasaltStatus(parseStatus(basalt));
-      setTunnelStatus(parseStatus(tunnelStatus));
+      setBasaltStatus(parseBasaltStatus(basalt));
+      setTunnelStatus(parseTunnelStatus(tunnelStatus));
     } catch (error) {
       console.error("Failed to get status:", error);
     }
@@ -380,6 +369,7 @@ function App() {
       });
       setSettingsLoaded(true);
       setSettingsError(null);
+      setAppliedModelsDir(s.models_dir ?? "");
       return s;
     } catch (error) {
       setSettingsError(humanError(error, "Не удалось загрузить настройки"));
@@ -471,27 +461,27 @@ function App() {
   // Load model groups when models tab opens (F-5.5: inline error/retry)
   useEffect(() => {
     if (tab === "models" && !browseLoaded && !browseError && !browseLoading) {
-      void loadCatalog(settings.models_dir);
+      void loadCatalog(appliedModelsDir ?? undefined);
     }
-  }, [tab, browseLoaded, browseError, browseLoading, settings.models_dir, loadCatalog]);
+  }, [tab, browseLoaded, browseError, browseLoading, appliedModelsDir, loadCatalog]);
 
   const retryBrowse = () => {
     setBrowseError(null);
-    void loadCatalog(settings.models_dir);
+    void loadCatalog(appliedModelsDir ?? undefined);
   };
 
-  // Reload models dir + local list and reset the catalog on settings load /
-  // models_dir change (REQ-basalt-011), no restart needed.
+  // Reload models dir + local list and reset the catalog when the saved dir
+  // changes (REQ-basalt-011), not on every keystroke of the input.
   useEffect(() => {
-    if (!settingsLoaded) return;
-    const dir = settings.models_dir ?? "";
+    if (!settingsLoaded || appliedModelsDir === null) return;
+    const dir = appliedModelsDir;
     if (lastModelsDirRef.current === dir) return;
     lastModelsDirRef.current = dir;
     setBrowseGroups([]);
     setBrowseLoaded(false);
     setLocalScanError(null);
-    void loadLocalModels(settings.models_dir);
-  }, [settingsLoaded, settings.models_dir, loadLocalModels]);
+    void loadLocalModels(dir || undefined);
+  }, [settingsLoaded, appliedModelsDir, loadLocalModels]);
 
   // Preview is computed by the backend from the same settings object Start uses.
   useEffect(() => {
@@ -548,6 +538,9 @@ function App() {
   const resolvedConfigPath = configPath || (settings.basalt_config_dir
     ? `${settings.basalt_config_dir.replace(/[\\/]+$/, "")}/basalt_config.json`
     : "");
+  // Save is only allowed for the file actually loaded; after a successful read
+  // configPath is the canonical path, so they match.
+  const configPathsMatch = resolvedConfigPath !== "" && resolvedConfigPath === configTarget;
 
   const loadConfigFile = useCallback(async (path: string) => {
     if (!path) return;
@@ -556,6 +549,9 @@ function App() {
     try {
       const file = await invoke<BasaltConfigFile>("read_basalt_config", { path });
       setConfigTarget(file.path);
+      // Show the canonical path so Save targets exactly the loaded file.
+      setConfigPath(file.path);
+      configLoadedPathRef.current = file.path;
       setConfigValue(file.value);
       setConfigStamp(file.stamp);
       setConfigOriginal(JSON.stringify(file.value));
@@ -578,13 +574,19 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (tab !== "settings" || !settingsLoaded || !resolvedConfigPath) return;
-    if (configLoadedPathRef.current === resolvedConfigPath) return;
-    configLoadedPathRef.current = resolvedConfigPath;
-    void loadConfigFile(resolvedConfigPath);
-    // Deliberately not keyed on resolvedConfigPath: typing a path must not read on every keystroke.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, settingsLoaded, loadConfigFile]);
+    if (tab !== "settings" || !settingsLoaded) return;
+    const path = configPath || (settings.basalt_config_dir
+      ? `${settings.basalt_config_dir.replace(/[\\/]+$/, "")}/basalt_config.json`
+      : "");
+    if (!path || configLoadedPathRef.current === path) return;
+    // Debounce so typing a folder/path does not read a partial path per keystroke.
+    const timer = setTimeout(() => {
+      if (configLoadedPathRef.current === path) return;
+      configLoadedPathRef.current = path;
+      void loadConfigFile(path);
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [tab, settingsLoaded, settings.basalt_config_dir, configPath, loadConfigFile]);
 
   const pickConfigFile = async () => {
     const { open } = await import("@tauri-apps/plugin-dialog");
@@ -616,13 +618,13 @@ function App() {
   };
 
   const handleSaveConfig = async () => {
-    if (!configTarget || !configStamp || configValue === null) return;
+    if (!configPathsMatch || !configStamp || configValue === null) return;
     if (Object.keys(configLeafErrors).length > 0) return;
     setConfigSaving(true);
     setConfigError(null);
     try {
       const stamp = await invoke<ConfigStamp>("write_basalt_config", {
-        path: configTarget,
+        path: resolvedConfigPath,
         value: configValue,
         stamp: configStamp,
       });
@@ -667,7 +669,18 @@ function App() {
   const runTunnelStart = async () => {
     setBusyTunnelStart(true);
     try {
-      const result = await invoke<string>("start_tunnel");
+      // Same contract as Start Basalt: launch exactly the form values, not the disk copy.
+      const port = parseInt(sshPortStr, 10);
+      const keepalive = parseInt(keepaliveStr, 10);
+      const result = await invoke<string>("start_tunnel", {
+        config: {
+          tunnel: {
+            ...tunnel,
+            ssh_port: Number.isFinite(port) ? port : tunnel.ssh_port,
+            keepalive_secs: Number.isFinite(keepalive) ? keepalive : tunnel.keepalive_secs,
+          },
+        },
+      });
       showEvent(result);
       refreshStatuses();
     } catch (error) {
@@ -707,7 +720,7 @@ function App() {
   };
 
   const handleDownload = async (modelId: string) => {
-    const modelsDir = settings.models_dir ?? null;
+    const modelsDir = appliedModelsDir ?? null;
     const run = (overwrite: boolean) =>
       invoke("download_model", { modelId, modelsDir, overwrite });
 
@@ -730,7 +743,7 @@ function App() {
       }
       // Final download-progress event (percent=100) arrives before invoke resolves; ref holds the real filename.
       setDownloadStatusText(`Скачано ${lastDownloadedFileRef.current ?? lastDownloadedFile ?? modelId}`);
-      await loadLocalModels(settings.models_dir);
+      await loadLocalModels(appliedModelsDir ?? undefined);
       // Refresh the catalog so badges reflect the new file.
       setBrowseGroups([]);
       setBrowseLoaded(false);
@@ -800,9 +813,15 @@ function App() {
 
     setBusySave(true);
     try {
+      // Send only editable fields: selected_model is owned by select_model and
+      // must survive a settings Save (REQ-basalt-005 merge).
       await invoke("save_settings", {
         settings: {
-          ...settings,
+          basalt_path: settings.basalt_path,
+          basalt_config_dir: settings.basalt_config_dir,
+          basalt_url: settings.basalt_url,
+          basalt_extra_args: settings.basalt_extra_args,
+          models_dir: settings.models_dir,
           tunnel: {
             ssh_host: tunnel.ssh_host,
             ssh_port: portNum,
@@ -822,11 +841,8 @@ function App() {
         keepaliveStr: String(keepalive),
       });
       showEvent("Настройки сохранены");
-      // Successful Save reloads the Models tab without a restart (REQ-basalt-011).
-      void loadLocalModels(settings.models_dir);
-      setBrowseGroups([]);
-      setBrowseLoaded(false);
-      setLocalScanError(null);
+      // The applied dir effect reloads Models only when the saved dir changed.
+      setAppliedModelsDir(settings.models_dir ?? "");
     } catch (error) {
       showEvent(humanError(error, "Не удалось сохранить"));
     } finally {
@@ -1307,6 +1323,7 @@ function App() {
                     <div className="flex gap-2">
                       <Input
                         type="text"
+                        aria-label="Путь к исполняемому файлу Basalt"
                         value={settings.basalt_path || ""}
                         onChange={(e) => setSettings({ ...settings, basalt_path: e.target.value })}
                         placeholder="basalt-server"
@@ -1345,8 +1362,14 @@ function App() {
                     <div className="flex gap-2">
                       <Input
                         type="text"
+                        aria-label="Папка с конфигом Basalt (рабочая директория)"
                         value={settings.basalt_config_dir || ""}
-                        onChange={(e) => setSettings({ ...settings, basalt_config_dir: e.target.value })}
+                        onChange={(e) => {
+                          setSettings({ ...settings, basalt_config_dir: e.target.value });
+                          // Choosing a folder means "use <dir>/basalt_config.json".
+                          setConfigPath("");
+                          configLoadedPathRef.current = "";
+                        }}
                         placeholder="C:\\path\\to\\basalt"
                         disabled={!settingsLoaded}
                         className="flex-1"
@@ -1359,7 +1382,11 @@ function App() {
                         onClick={async () => {
                           const { open } = await import("@tauri-apps/plugin-dialog");
                           const dir = await open({ directory: true });
-                          if (dir) setSettings({ ...settings, basalt_config_dir: dir as string });
+                          if (dir) {
+                            setSettings({ ...settings, basalt_config_dir: dir as string });
+                            setConfigPath("");
+                            configLoadedPathRef.current = "";
+                          }
                         }}
                       >
                         <FolderOpen className="h-4 w-4" aria-hidden="true" />
@@ -1378,6 +1405,7 @@ function App() {
                     <div className="flex gap-2">
                       <Input
                         type="text"
+                        aria-label="Папка моделей"
                         value={settings.models_dir || ""}
                         onChange={(e) => setSettings({ ...settings, models_dir: e.target.value })}
                         placeholder="Папка загрузок/basalt-models"
@@ -1411,6 +1439,7 @@ function App() {
                     </div>
                     <Input
                       type="text"
+                      aria-label="URL health check"
                       value={settings.basalt_url || "http://127.0.0.1:8080/health"}
                       onChange={(e) => setSettings({ ...settings, basalt_url: e.target.value })}
                       disabled={!settingsLoaded}
@@ -1427,6 +1456,7 @@ function App() {
                     </div>
                     <Input
                       type="text"
+                      aria-label="Дополнительные аргументы запуска"
                       value={settings.basalt_extra_args || ""}
                       onChange={(e) => setSettings({ ...settings, basalt_extra_args: e.target.value })}
                       placeholder="--ctx-size 8192 --threads 8"
@@ -1469,6 +1499,7 @@ function App() {
                     <div className="flex gap-2">
                       <Input
                         type="text"
+                        aria-label="Файл конфига Basalt"
                         value={resolvedConfigPath}
                         onChange={(e) => {
                           setConfigPath(e.target.value);
@@ -1541,6 +1572,7 @@ function App() {
                                   <input
                                     type="checkbox"
                                     className="h-4 w-4"
+                                    aria-label={`${label} (${leaf.path})`}
                                     checked={Boolean(leaf.value)}
                                     onChange={(e) => updateLeaf(leaf, e.target.checked)}
                                   />
@@ -1549,15 +1581,17 @@ function App() {
                               ) : leaf.type === "number" ? (
                                 <Input
                                   type="number"
+                                  aria-label={`${label} (${leaf.path})`}
                                   value={configNumStr[leaf.path] ?? String(leaf.value)}
                                   onChange={(e) => onNumberChange(leaf, e.target.value)}
                                   error={configLeafErrors[leaf.path]}
                                 />
                               ) : leaf.type === "null" ? (
-                                <Input type="text" value="null" readOnly disabled />
+                                <Input type="text" aria-label={`${label} (${leaf.path})`} value="null" readOnly disabled />
                               ) : (
                                 <Input
                                   type="text"
+                                  aria-label={`${label} (${leaf.path})`}
                                   value={secret && !shown ? maskSecret(String(leaf.value)) : String(leaf.value)}
                                   readOnly={secret && !shown}
                                   onChange={(e) => updateLeaf(leaf, e.target.value)}
@@ -1573,17 +1607,24 @@ function App() {
                       <Button
                         variant="secondary"
                         onClick={handleSaveConfig}
-                        disabled={configSaving || Object.keys(configLeafErrors).length > 0}
+                        disabled={configSaving || !configPathsMatch || Object.keys(configLeafErrors).length > 0}
                         aria-busy={configSaving}
                       >
                         {configSaving ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : null}
                         {configSaving ? "Сохранение..." : "Сохранить конфиг"}
                       </Button>
+                      {!configPathsMatch && configValue !== null && (
+                        <p className="text-sm text-muted" role="status">
+                          Путь изменён: дождитесь чтения файла или нажмите «Обновить».
+                        </p>
+                      )}
                       <p className="text-xs text-muted">
                         Файл будет переформатирован: порядок ключей и отступы могут измениться. Если Basalt запущен, изменения применятся после перезапуска; сервер может перезаписать файл. Менеджер не передаёт --config; файл применится, только если сборка Basalt читает его сама.
                       </p>
                     </>
-                  ) : null}
+                  ) : (
+                    <p className="text-sm text-muted" role="status">Чтение конфига...</p>
+                  )}
                 </section>
 
                 <section className="rounded-lg border border-edge p-4 flex flex-col gap-3">
@@ -1646,6 +1687,7 @@ function App() {
                     </div>
                     <Input
                       type="text"
+                      aria-label="Remote spec (-R)"
                       value={tunnel.remote_spec}
                       onChange={(e) => setTunnel({ ...tunnel, remote_spec: e.target.value })}
                       placeholder="172.19.0.1:8090:127.0.0.1:8080"
@@ -1664,6 +1706,7 @@ function App() {
                     <Input
                       type="number"
                       id="keepalive-input"
+                      aria-label="Keepalive (секунды)"
                       value={keepaliveStr}
                       onChange={(e) => setKeepaliveStr(e.target.value)}
                       placeholder="30"

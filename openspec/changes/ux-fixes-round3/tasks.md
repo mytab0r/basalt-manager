@@ -221,3 +221,25 @@ interface AppSettings { basalt_path?: string; basalt_config_dir?: string;
       `python3 scripts/validate_tokens.py tokens/`,
       `python3 scripts/validate_contrast.py tokens/colors.json`,
       `python3 scripts/validate_theme_refs.py`.
+
+## Gate#2 fixes (2026-12-14)
+
+- [x] TUN-01: отдельные парсеры статусов (`parseBasaltStatus` / `parseTunnelStatus`),
+      `running:N` не переименовывается; `scripts/check_status_parse.mjs`.
+- [x] SYS-03: child остаётся в состоянии, монитор делает `try_wait`; stop убивает,
+      `get_basalt_status` reap-ит мёртвый child; tray quit находит процесс.
+- [x] A01: `?blobs=true`, самый большой GGUF-sibling по `size`, имя из `rfilename`,
+      raw slash в URL; тесты URL/выбора файла.
+- [x] F-01/F-02: панель конфига читает путь при смене папки (debounce 400 мс),
+      `configPath` канонизируется после чтения, Save заблокирован при расхождении.
+- [x] F-03: Save шлёт только редактируемые поля, `selected_model` не откатывается;
+      тест merge.
+- [x] F-04: `aria-label` у всех полей Settings и листьев конфига (JSON-path).
+- [x] A02: `family_key` срезает только quant/GGUF/shard, сохраняет размер и
+      архитектуру; тесты Qwen3-8B/30B/A3B.
+- [x] A03/F-05: скан запускается только по сохранённому `models_dir`.
+- [x] TUN-02/03/04: супервизор живёт до 10 попыток, reap мёртвого child, guard
+      `active` в backoff.
+- [x] TUN-05/FLOW-01: `start_tunnel(config)` и сохранённый URL health-poll; тесты
+      источника.
+- [x] DOC-01: даши убраны из новых файлов; `check_no_emoji.py` по ним зелёный.

@@ -102,12 +102,29 @@ struct BasaltState {
     manually_stopped: bool,
     started_at: Option<Instant>,
     restart_count: u32,
+    /// Effective health-check URL from the launch config, kept for the poller
+    /// so an unsaved `basalt_url` is not silently ignored.
+    url: Option<String>,
+}
+
+#[derive(Clone)]
+struct TunnelLaunch {
+    host: String,
+    port: u64,
+    remote: String,
+    keepalive: u64,
 }
 
 #[derive(Default)]
 struct TunnelState {
     child: Option<Child>,
     started_at: Option<Instant>,
+    /// True from `start_tunnel` until stop/failure, including the restart backoff
+    /// window. Guards a second supervisor and keeps Stop available.
+    active: bool,
+    /// Launch config captured at start; the supervisor relaunches from this,
+    /// not from the (possibly unsaved) disk config.
+    launch: Option<TunnelLaunch>,
 }
 
 struct AppState {
@@ -185,6 +202,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
     }
 
     basalt.manually_stopped = false;
+    basalt.url = Some(url.to_string());
 
     let mut cmd = Command::new(&exe);
     cmd.args(&args)
@@ -217,14 +235,25 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
     let restart_buffer = state.stderr_buffer.clone();
 
     tokio::spawn(async move {
-        let mut child = {
+        // Poll the shared child instead of taking it: stop/status/tray must still
+        // find and kill the process. `None` means someone else took it (stop/quit).
+        let status = loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
             let mut guard = basalt_clone.lock().unwrap();
-            match guard.child.take() {
-                Some(c) => c,
+            let exited = match guard.child.as_mut() {
+                Some(c) => match c.try_wait() {
+                    Ok(Some(status)) => Some(Ok(status)),
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                },
                 None => return,
+            };
+            if let Some(status) = exited {
+                guard.child = None;
+                guard.started_at = None;
+                break status;
             }
         };
-        let status = child.wait().await;
 
         let should_restart = {
             let mut basalt = basalt_clone.lock().unwrap();
@@ -266,6 +295,9 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
 
             while attempts < 10 {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
+                if basalt_clone.lock().unwrap().manually_stopped {
+                    return;
+                }
 
                 let mut restart_cmd = Command::new(&restart_exe);
                 restart_cmd.args(&restart_args)
@@ -370,97 +402,123 @@ async fn basalt_health_ok(url: &str) -> bool {
     }
 }
 
+/// Status of the app-spawned process, not the poll URL's guess.
+fn basalt_status_line(spawned: bool, health_ok: bool, uptime: u64) -> String {
+    match (spawned, health_ok) {
+        (true, true) => format!("online:{}s", uptime),
+        (false, true) => "online-ext:0s".to_string(),
+        (true, false) => "offline:0s".to_string(),
+        (false, false) => "stopped".to_string(),
+    }
+}
+
+/// Saved launch URL wins over the disk config so an unsaved `basalt_url` still polls.
+fn status_url(saved: Option<&str>, config: &serde_json::Value) -> String {
+    saved
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            config
+                .get("basalt_url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:8080/health".to_string())
+}
+
 #[tauri::command]
 async fn get_basalt_status(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
     // Status distinguishes spawned vs external via health check.
     let _ = app;
-    let config = load_config();
-    let url = config
-        .get("basalt_url")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("http://127.0.0.1:8080/health");
+    let saved_url = state.basalt.lock().unwrap().url.clone();
+    let disk = if saved_url.is_none() { load_config() } else { serde_json::json!({}) };
+    let url = status_url(saved_url.as_deref(), &disk);
 
-    let spawned = state.basalt.lock().unwrap().child.is_some();
-    let health_ok = basalt_health_ok(url).await;
-
-    match (spawned, health_ok) {
-        (true, true) => {
-            let uptime = state
-                .basalt
-                .lock()
-                .unwrap()
-                .started_at
-                .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0);
-            Ok(format!("online:{}s", uptime))
+    let (spawned, uptime) = {
+        let mut basalt = state.basalt.lock().unwrap();
+        // Reap a dead child so a stopped server never reports "spawned".
+        if let Some(child) = basalt.child.as_mut() {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                basalt.child = None;
+                basalt.started_at = None;
+            }
         }
-        (false, true) => Ok("online-ext:0s".to_string()),
-        (true, false) => Ok("offline:0s".to_string()),
-        (false, false) => Ok("stopped".to_string()),
-    }
+        (
+            basalt.child.is_some(),
+            basalt.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+        )
+    };
+    let health_ok = basalt_health_ok(&url).await;
+
+    Ok(basalt_status_line(spawned, health_ok, uptime))
 }
 
-#[tauri::command]
-async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    let config = load_config();
-
-    let mut tunnel = state.tunnel.lock().unwrap();
-    if tunnel.child.is_some() {
-        return Err("Туннель уже запущен".to_string());
-    }
-
-    // Reverse SSH tunnel, same shape as the user's script:
-    // ssh -N -T -p PORT -o BatchMode=yes ... -R REMOTE_SPEC user@host
-    let host = config
-        .get("tunnel")
+fn parse_tunnel_launch(config: &serde_json::Value) -> Result<TunnelLaunch, String> {
+    let tunnel = config.get("tunnel");
+    let host = tunnel
         .and_then(|t| t.get("ssh_host"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or("Укажите SSH-хост туннеля в настройках")?;
-    let port = config
-        .get("tunnel")
+    let port = tunnel
         .and_then(|t| t.get("ssh_port"))
         .and_then(|v| v.as_u64())
         .unwrap_or(22);
-    let remote = config
-        .get("tunnel")
+    let remote = tunnel
         .and_then(|t| t.get("remote_spec"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or("Укажите remote spec туннеля в настройках")?;
     validate_remote_spec(remote)?;
     validate_port(port)?;
-    let keepalive = config
-        .get("tunnel")
+    let keepalive = tunnel
         .and_then(|t| t.get("keepalive_secs"))
         .and_then(|v| v.as_u64())
         .unwrap_or(30);
+    Ok(TunnelLaunch { host: host.to_string(), port, remote: remote.to_string(), keepalive })
+}
 
+/// Reverse SSH tunnel, same shape as the user's script:
+/// ssh -N -T -p PORT -o BatchMode=yes ... -R REMOTE_SPEC user@host
+fn spawn_ssh(launch: &TunnelLaunch) -> std::io::Result<Child> {
     let mut cmd = Command::new("ssh");
-    cmd.args(["-N", "-T", "-p", &port.to_string()])
+    cmd.args(["-N", "-T", "-p", &launch.port.to_string()])
         .args([
             "-o", "BatchMode=yes",
-            "-o", &format!("ServerAliveInterval={}", keepalive),
+            "-o", &format!("ServerAliveInterval={}", launch.keepalive),
             "-o", "ServerAliveCountMax=3",
             "-o", "ExitOnForwardFailure=yes",
             "-o", "StrictHostKeyChecking=accept-new",
-            "-R", &remote,
+            "-R", &launch.remote,
             "--",
         ])
-        .arg(host)
+        .arg(&launch.host)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
+    cmd.spawn()
+}
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить ssh: {}", e))?;
+#[tauri::command]
+async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_json::Value) -> Result<String, String> {
+    // One source of truth: launch from the config the UI shows, not the disk copy.
+    let launch = parse_tunnel_launch(&config)?;
+
+    let mut tunnel = state.tunnel.lock().unwrap();
+    // `active` also covers the restart-backoff window, where `child` is None.
+    if tunnel.active || tunnel.child.is_some() {
+        return Err("Туннель уже запущен".to_string());
+    }
+
+    let mut child = spawn_ssh(&launch).map_err(|e| format!("Не удалось запустить ssh: {}", e))?;
 
     spawn_stderr_drain(&mut child, Some(app.clone()), state.stderr_buffer.clone());
 
     let pid = child.id();
     tunnel.child = Some(child);
     tunnel.started_at = Some(Instant::now());
+    tunnel.active = true;
+    tunnel.launch = Some(launch.clone());
     drop(tunnel);
 
     // Keepalive supervisor: restart ssh on drop, like the user's PowerShell loop.
@@ -471,74 +529,69 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
     tokio::spawn(async move {
         let mut attempts: u32 = 0;
         loop {
-            let exited = {
+            // Wait for the current child to exit (or for Stop to be requested).
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 let mut guard = tunnel_clone.lock().unwrap();
-                match guard.child.as_mut() {
-                    Some(c) => match c.try_wait() {
-                        Ok(Some(_)) => {
-                            guard.child = None;
-                            true
-                        }
-                        Ok(None) => false,
-                        Err(_) => {
-                            guard.child = None;
-                            true
-                        }
-                    },
-                    None => true, // stopped manually
+                if !guard.active {
+                    return;
                 }
-            };
-            if !exited {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-            // Child gone: manual stop or crash
-            {
-                let guard = tunnel_clone.lock().unwrap();
-                if guard.child.is_none() && guard.started_at.is_none() {
+                let exited = match guard.child.as_mut() {
+                    Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
+                    None => true,
+                };
+                if exited {
+                    guard.child = None;
                     break;
                 }
             }
-            attempts += 1;
-            if attempts >= 10 {
-                app_clone.emit("tunnel-restart-failed", "Туннель не восстанавливается (10 попыток)").ok();
-                break;
-            }
-            // Crash: wait and relaunch
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            app_clone.emit("tunnel-restarting", "").ok();
-            let config = load_config();
-            let host = config.get("tunnel").and_then(|t| t.get("ssh_host")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let remote = config.get("tunnel").and_then(|t| t.get("remote_spec")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let port = config.get("tunnel").and_then(|t| t.get("ssh_port")).and_then(|v| v.as_u64()).unwrap_or(22);
-            if host.is_empty() || remote.is_empty() {
-                break;
-            }
-            let keepalive = config.get("tunnel").and_then(|t| t.get("keepalive_secs")).and_then(|v| v.as_u64()).unwrap_or(30);
-            if let Err(e) = validate_remote_spec(&remote).and_then(|_| validate_port(port)) {
-                eprintln!("Tunnel relaunch aborted: {}", e);
-                app_clone.emit("tunnel-restart-failed", format!("Неверная конфигурация туннеля: {}", e)).ok();
-                break;
-            }
-            let mut cmd = Command::new("ssh");
-            let new_child = cmd
-                .args(["-N", "-T", "-p", &port.to_string()])
-                .args(["-o", "BatchMode=yes", "-o", &format!("ServerAliveInterval={}", keepalive), "-o", "ServerAliveCountMax=3", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new", "-R", &remote, "--"])
-                .arg(&host)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .spawn();
-            match new_child {
-                Ok(mut c) => {
-                    spawn_stderr_drain(&mut c, Some(app_clone.clone()), supervisor_buffer.clone());
+
+            // Relaunch until success or the attempt budget is spent.
+            loop {
+                attempts += 1;
+                if attempts > 10 {
+                    app_clone.emit("tunnel-restart-failed", "Туннель не восстанавливается (10 попыток)").ok();
                     let mut guard = tunnel_clone.lock().unwrap();
-                    guard.child = Some(c);
-                    break; // back to polling; reset attempts on success below
+                    guard.active = false;
+                    guard.started_at = None;
+                    guard.launch = None;
+                    return;
                 }
-                Err(e) => {
-                    eprintln!("Tunnel relaunch failed: {}", e);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
+                app_clone.emit("tunnel-restarting", "").ok();
+
+                // Backoff capped at 60s; 1s slices so Stop interrupts it.
+                let delay = (10u64 * attempts as u64).min(60);
+                let mut stopped = false;
+                for _ in 0..delay {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if !tunnel_clone.lock().unwrap().active {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    return;
+                }
+
+                let launch = match tunnel_clone.lock().unwrap().launch.clone() {
+                    Some(l) => l,
+                    None => return,
+                };
+                match spawn_ssh(&launch) {
+                    Ok(mut c) => {
+                        spawn_stderr_drain(&mut c, Some(app_clone.clone()), supervisor_buffer.clone());
+                        let mut guard = tunnel_clone.lock().unwrap();
+                        if !guard.active {
+                            let _ = c.start_kill();
+                            return;
+                        }
+                        guard.child = Some(c);
+                        attempts = 0;
+                        break; // back to polling
+                    }
+                    Err(e) => {
+                        eprintln!("Tunnel relaunch failed: {}", e);
+                    }
                 }
             }
         }
@@ -549,33 +602,46 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
 
 #[tauri::command]
 async fn stop_tunnel(state: State<'_, AppState>) -> Result<String, String> {
-    let child = {
+    let (child, was_active) = {
         let mut guard = state.tunnel.lock().unwrap();
-        let child = guard.child.take();
-        if child.is_some() {
-            guard.started_at = None; // signal supervisor to exit
-        }
-        child
+        let was_active = guard.active || guard.child.is_some();
+        guard.active = false;
+        guard.started_at = None;
+        guard.launch = None;
+        (guard.child.take(), was_active)
     }; // guard dropped before await
 
     if let Some(mut child) = child {
         let _ = child.kill().await;
+    }
+    if was_active {
         Ok("Туннель остановлен".to_string())
     } else {
         Err("Туннель не запущен".to_string())
     }
 }
 
+fn tunnel_status_line(active: bool, uptime: u64) -> String {
+    if active {
+        format!("running:{}s", uptime)
+    } else {
+        "stopped".to_string()
+    }
+}
+
 #[tauri::command]
 fn get_tunnel_status(state: State<'_, AppState>) -> Result<String, String> {
-    let tunnel = state.tunnel.lock().unwrap();
-
-    if tunnel.child.is_some() {
-        let uptime = tunnel.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        Ok(format!("running:{}s", uptime))
-    } else {
-        Ok("stopped".to_string())
+    let mut tunnel = state.tunnel.lock().unwrap();
+    // Reap a dead child so a finished ssh never reads as "running".
+    if let Some(child) = tunnel.child.as_mut() {
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            tunnel.child = None;
+        }
     }
+    Ok(tunnel_status_line(
+        tunnel.active,
+        tunnel.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+    ))
 }
 
 fn load_tray_image(name: &str) -> Result<Image<'static>, String> {
@@ -703,11 +769,12 @@ fn family_key(id: &str, tags: &[serde_json::Value]) -> String {
         .map(|t| &t["base_model:".len()..])
         .unwrap_or(id);
     let mut key = normalize_model_key(raw);
-    // Repo ids and hand-downloaded files carry quant suffixes; strip them so
-    // both sides of a family comparison normalize the same way.
+    // Repo ids and hand-downloaded files carry quant suffixes; strip only those so
+    // both sides normalize the same. Size (`30b`, `8b`) and architecture (`a3b`)
+    // stay: they distinguish families.
     static QUANT: OnceLock<regex::Regex> = OnceLock::new();
     let quant = QUANT.get_or_init(|| {
-        regex::Regex::new(r"(?i)(?:GGUF|Q[0-9][A-Z0-9_]*|[0-9]+B(?:-A[0-9]+B)?|Instruct|Base|Uncensored|Abliterated|Heretic|GSQ|RCO|MLX|Exllama|Awq|Gptq)$").unwrap()
+        regex::Regex::new(r"(?i)(?:GGUF|(?:I?Q[0-9][A-Z0-9_]*)|(?:BF16|F16|F32))$").unwrap()
     });
     loop {
         let trimmed = key.trim_end_matches(['-', '_', '.']).to_string();
@@ -976,6 +1043,41 @@ fn finalize_download(part_path: &Path, file_path: &Path) -> Result<(), String> {
     result
 }
 
+/// `?blobs=true` is required or `siblings[].size` is absent (measured), and the
+/// repo id must keep its raw slash: HF answers 400 to `%2F` in this path.
+fn model_files_url(model_id: &str) -> String {
+    format!("https://huggingface.co/api/models/{}?blobs=true", model_id)
+}
+
+/// Largest GGUF sibling by `size` (skip entries without size, e.g. `.part`).
+fn pick_largest_gguf(siblings: &[serde_json::Value]) -> Option<(String, u64)> {
+    let mut best: Option<(String, u64)> = None;
+    for f in siblings {
+        let (Some(path), Some(size)) = (
+            f.get("rfilename").and_then(|v| v.as_str()),
+            f.get("size").and_then(|v| v.as_u64()),
+        ) else {
+            continue;
+        };
+        if !path.to_lowercase().ends_with(".gguf") {
+            continue;
+        }
+        match &best {
+            Some((_, cur)) if *cur >= size => {}
+            _ => best = Some((path.to_string(), size)),
+        }
+    }
+    best
+}
+
+/// Keeps `rfilename` subdirectories while escaping spaces and other unsafe chars.
+fn encode_rfilename(path: &str) -> String {
+    path.split('/')
+        .map(|seg| urlencoding::encode(seg).into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 #[tauri::command]
 async fn download_model(app: AppHandle, model_id: String, models_dir: Option<String>, overwrite: bool) -> Result<String, String> {
     let models_dir = resolve_models_dir(models_dir.as_deref())?;
@@ -987,10 +1089,7 @@ async fn download_model(app: AppHandle, model_id: String, models_dir: Option<Str
 
     // List actual GGUF files in the repo and pick the largest quant,
     // instead of guessing <repo-name>.gguf which 404s on multi-quant repos.
-    let files_url = format!(
-        "https://huggingface.co/api/models/{}",
-        urlencoding::encode(&model_id)
-    );
+    let files_url = model_files_url(&model_id);
     let client = reqwest::Client::new();
     let repo = client
         .get(&files_url)
@@ -1003,16 +1102,7 @@ async fn download_model(app: AppHandle, model_id: String, models_dir: Option<Str
     if repo.status().is_success() {
         if let Ok(info) = repo.json::<serde_json::Value>().await {
             if let Some(files) = info.get("siblings").and_then(|s| s.as_array()) {
-                for f in files {
-                    if let (Some(path), Some(size)) = (f.get("rfilename").and_then(|v| v.as_str()), f.get("size").and_then(|v| v.as_u64())) {
-                        if path.to_lowercase().ends_with(".gguf") {
-                            match gguf_file {
-                                Some((_, cur)) if cur >= size => {}
-                                _ => gguf_file = Some((path.to_string(), size)),
-                            }
-                        }
-                    }
-                }
+                gguf_file = pick_largest_gguf(files);
             }
         }
     }
@@ -1029,7 +1119,7 @@ async fn download_model(app: AppHandle, model_id: String, models_dir: Option<Str
     let download_url = format!(
         "https://huggingface.co/{}/resolve/main/{}",
         model_id,
-        urlencoding::encode(&download_url_path)
+        encode_rfilename(&download_url_path)
     );
 
     let response = client
@@ -1829,15 +1919,81 @@ mod tests {
     #[test]
     fn family_key_uses_base_model_tag() {
         let tags = vec![serde_json::json!("base_model:Qwen/Qwen3-30B"), serde_json::json!("gguf")];
-        assert_eq!(family_key("someuser/Qwen3-30B-GGUF", &tags), "qwen3");
+        assert_eq!(family_key("someuser/Qwen3-30B-GGUF", &tags), "qwen3-30b");
     }
 
     #[test]
-    fn family_key_fallback_strips_quant_suffix() {
-        let tags: Vec<serde_json::Value> = vec![serde_json::json!("gguf")];
-        let key = family_key("Baiyunbuche/Qwen3-30B-A3B-GGUF", &tags);
-        assert!(key.starts_with("qwen3"), "unexpected key: {}", key);
-        assert!(!key.contains("gguf"));
+    fn family_key_keeps_size_strips_quant() {
+        // Quant/GGUF suffixes and shards are stripped; size and architecture stay.
+        assert_eq!(family_key("Baiyunbuche/Qwen3-30B-A3B-GGUF", &[]), "qwen3-30b-a3b");
+        assert_eq!(family_key("Qwen3-30B-A3B-Q4_K_M", &[]), "qwen3-30b-a3b");
+        assert_eq!(family_key("Qwen3-30B-A3B-Q8_0-00001-of-00002", &[]), "qwen3-30b-a3b");
+        assert_eq!(family_key("u/Qwen3-8B-GGUF", &[]), "qwen3-8b");
+        assert_ne!(family_key("u/Qwen3-8B-GGUF", &[]), family_key("u/Qwen3-30B-GGUF", &[]));
+    }
+
+    #[test]
+    fn download_url_targets_largest_sibling() {
+        assert_eq!(
+            model_files_url("Qwen/Qwen3-30B-A3B-GGUF"),
+            "https://huggingface.co/api/models/Qwen/Qwen3-30B-A3B-GGUF?blobs=true"
+        );
+        let siblings = vec![
+            serde_json::json!({"rfilename": "README.md", "size": 10}),
+            serde_json::json!({"rfilename": "model-Q4_K_M.gguf", "size": 100}),
+            serde_json::json!({"rfilename": "model-Q8_0.GGUF", "size": 200}),
+            serde_json::json!({"rfilename": "no-size.gguf"}),
+        ];
+        assert_eq!(
+            pick_largest_gguf(&siblings),
+            Some(("model-Q8_0.GGUF".to_string(), 200))
+        );
+        assert_eq!(pick_largest_gguf(&[serde_json::json!({"rfilename": "x.txt", "size": 1})]), None);
+        assert_eq!(encode_rfilename("sub dir/a b.gguf"), "sub%20dir/a%20b.gguf");
+    }
+
+    #[test]
+    fn status_lines_and_source() {
+        assert_eq!(basalt_status_line(true, true, 7), "online:7s");
+        assert_eq!(basalt_status_line(false, true, 0), "online-ext:0s");
+        assert_eq!(basalt_status_line(true, false, 0), "offline:0s");
+        assert_eq!(basalt_status_line(false, false, 0), "stopped");
+        // Tunnel vocabulary stays running/stopped; active covers backoff too.
+        assert_eq!(tunnel_status_line(true, 3), "running:3s");
+        assert_eq!(tunnel_status_line(false, 0), "stopped");
+        // The saved launch URL wins over a stale disk config.
+        let disk = serde_json::json!({"basalt_url": "http://127.0.0.1:9000/health"});
+        assert_eq!(status_url(Some("http://127.0.0.1:8080/health"), &disk), "http://127.0.0.1:8080/health");
+        assert_eq!(status_url(None, &disk), "http://127.0.0.1:9000/health");
+        assert_eq!(status_url(None, &serde_json::json!({})), "http://127.0.0.1:8080/health");
+    }
+
+    #[test]
+    fn parse_tunnel_launch_reads_config_not_disk() {
+        let cfg = serde_json::json!({"tunnel": {
+            "ssh_host": "root@example", "ssh_port": 2222,
+            "remote_spec": "172.19.0.1:8090:127.0.0.1:8080", "keepalive_secs": 0
+        }});
+        let launch = parse_tunnel_launch(&cfg).unwrap();
+        assert_eq!(launch.host, "root@example");
+        assert_eq!(launch.port, 2222);
+        assert_eq!(launch.keepalive, 0);
+        assert!(parse_tunnel_launch(&serde_json::json!({"tunnel": {}})).is_err());
+        let bad = serde_json::json!({"tunnel": {"ssh_host": "h", "remote_spec": "1:2:3"}});
+        assert!(parse_tunnel_launch(&bad).is_err());
+    }
+
+    #[test]
+    fn merge_settings_form_keeps_selected_model() {
+        // The form payload omits selected_model; merge must not overwrite it.
+        let mut config = serde_json::json!({"selected_model": "fresh", "basalt_path": "/old"});
+        merge_settings(
+            &mut config,
+            serde_json::json!({"basalt_path": "/new", "models_dir": "", "basalt_url": "http://127.0.0.1:8080/health"}),
+        );
+        assert_eq!(config["selected_model"], "fresh");
+        assert_eq!(config["basalt_path"], "/new");
+        assert_eq!(config["models_dir"], "");
     }
 
     #[test]
