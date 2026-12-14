@@ -102,6 +102,9 @@ struct BasaltState {
     manually_stopped: bool,
     started_at: Option<Instant>,
     restart_count: u32,
+    /// True while spawned or waiting to auto-restart. The monitor owns writes;
+    /// status reads this and never reaps, so polling cannot steal the exit.
+    active: bool,
     /// Effective health-check URL from the launch config, kept for the poller
     /// so an unsaved `basalt_url` is not silently ignored.
     url: Option<String>,
@@ -125,6 +128,36 @@ struct TunnelState {
     /// Launch config captured at start; the supervisor relaunches from this,
     /// not from the (possibly unsaved) disk config.
     launch: Option<TunnelLaunch>,
+}
+
+/// A relaunch that dies sooner than this is a host-down flap, not a recovered
+/// session. Counted as a consecutive failure; 60s is the healthy baseline.
+const TUNNEL_HEALTHY_SESSION: Duration = Duration::from_secs(60);
+const TUNNEL_MAX_ATTEMPTS: u32 = 10;
+
+/// Next attempt number for a session of `session` seconds. A healthy session
+/// resets the budget to 1; anything shorter extends the failure streak. `ssh`
+/// spawns fine against an unreachable host, so a successful spawn alone proves
+/// nothing.
+fn tunnel_next_attempt(attempts: u32, session: Duration) -> u32 {
+    if session >= TUNNEL_HEALTHY_SESSION {
+        1
+    } else {
+        attempts + 1
+    }
+}
+
+/// A tunnel is running only while its ssh child is alive; a dead child is
+/// cleared so it never reads as running. The supervisor owns relaunch.
+fn tunnel_running(state: &mut TunnelState) -> bool {
+    let alive = match state.child.as_mut() {
+        Some(child) => matches!(child.try_wait(), Ok(None)),
+        None => false,
+    };
+    if !alive {
+        state.child = None;
+    }
+    alive
 }
 
 struct AppState {
@@ -166,6 +199,37 @@ fn spawn_stderr_drain(child: &mut Child, app: Option<AppHandle>, buffer: Arc<Mut
     }
 }
 
+/// Refuse Start while a process runs or the supervisor is in restart backoff:
+/// a second spawn would orphan the first child.
+fn basalt_start_guard(state: &BasaltState) -> Result<(), String> {
+    if state.active || state.child.is_some() {
+        Err("Basalt уже запускается или перезапускается".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Read-only status snapshot. The monitor is the only reaper; calling
+/// `try_wait` here would consume the exit and lose the crash toast + restart.
+fn basalt_status_snapshot(state: &BasaltState) -> (bool, u64) {
+    (
+        state.active,
+        state.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+    )
+}
+
+/// Take the child's exit exactly once and clear it. Sole reaper for Basalt.
+fn reap_basalt(state: &mut BasaltState) -> Option<std::io::Result<std::process::ExitStatus>> {
+    let outcome = match state.child.as_mut()?.try_wait() {
+        Ok(None) => return None,
+        Ok(Some(status)) => Ok(status),
+        Err(e) => Err(e),
+    };
+    state.child = None;
+    state.started_at = None;
+    Some(outcome)
+}
+
 #[tauri::command]
 async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_json::Value) -> Result<String, String> {
     // Start and preview share launch_config: the argv/cwd shown is the argv/cwd spawned.
@@ -197,9 +261,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
 
     let mut basalt = state.basalt.lock().unwrap();
 
-    if basalt.child.is_some() {
-        return Err("Basalt уже запущен".to_string());
-    }
+    basalt_start_guard(&basalt)?;
 
     basalt.manually_stopped = false;
     basalt.url = Some(url.to_string());
@@ -222,6 +284,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
     let pid = child.id();
     basalt.child = Some(child);
     basalt.started_at = Some(Instant::now());
+    basalt.active = true;
 
     // Update tray icon to running (green)
     update_tray_icon(&app, "tray-running").ok();
@@ -240,25 +303,16 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
         let status = loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let mut guard = basalt_clone.lock().unwrap();
-            let exited = match guard.child.as_mut() {
-                Some(c) => match c.try_wait() {
-                    Ok(Some(status)) => Some(Ok(status)),
-                    Ok(None) => None,
-                    Err(e) => Some(Err(e)),
-                },
-                None => return,
-            };
-            if let Some(status) = exited {
-                guard.child = None;
-                guard.started_at = None;
+            if guard.child.is_none() {
+                return;
+            }
+            if let Some(status) = reap_basalt(&mut guard) {
                 break status;
             }
         };
 
         let should_restart = {
             let mut basalt = basalt_clone.lock().unwrap();
-            basalt.child = None;
-            basalt.started_at = None;
 
             match status {
                 Ok(exit_status) => {
@@ -269,6 +323,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
                         true
                     } else {
                         basalt.restart_count = 0;
+                        basalt.active = false;
                         false
                     }
                 }
@@ -278,6 +333,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
                         app_clone.emit("basalt-crashed", format!("Process error: {}", e)).ok();
                         true
                     } else {
+                        basalt.active = false;
                         false
                     }
                 }
@@ -295,8 +351,12 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
 
             while attempts < 10 {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
-                if basalt_clone.lock().unwrap().manually_stopped {
-                    return;
+                {
+                    let b = basalt_clone.lock().unwrap();
+                    // Stop clears `active`; a stale backoff must not resurrect it.
+                    if !b.active || b.manually_stopped {
+                        return;
+                    }
                 }
 
                 let mut restart_cmd = Command::new(&restart_exe);
@@ -311,6 +371,11 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
                     Ok(mut new_child) => {
                         spawn_stderr_drain(&mut new_child, Some(app_clone.clone()), restart_buffer.clone());
                         let mut b = basalt_clone.lock().unwrap();
+                        if !b.active || b.manually_stopped {
+                            drop(b);
+                            let _ = new_child.start_kill();
+                            return;
+                        }
                         b.child = Some(new_child);
                         b.started_at = Some(Instant::now());
                         b.restart_count = 0;
@@ -329,6 +394,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
 
             if attempts >= 10 {
                 eprintln!("Basalt: max restart attempts reached");
+                basalt_clone.lock().unwrap().active = false;
                 update_tray_icon(&app_clone, "tray-stopped").ok();
                 app_clone.emit("basalt-restart-failed", "Max restart attempts reached").ok();
             }
@@ -340,13 +406,21 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
 
 #[tauri::command]
 async fn stop_basalt(state: State<'_, AppState>) -> Result<String, String> {
-    let child = state.basalt.lock().unwrap().child.take();
-    state.basalt.lock().unwrap().manually_stopped = true;
+    let (child, was_active) = {
+        let mut basalt = state.basalt.lock().unwrap();
+        // `active` also covers the restart-backoff window, where child is None.
+        let was_active = basalt.active || basalt.child.is_some();
+        basalt.active = false;
+        basalt.manually_stopped = true;
+        basalt.started_at = None;
+        (basalt.child.take(), was_active)
+    }; // guard dropped before await
 
     if let Some(mut child) = child {
         // Try graceful shutdown first
         let _ = child.kill().await;
-
+    }
+    if was_active {
         Ok("Basalt остановлен".to_string())
     } else {
         Err("Basalt не запущен".to_string())
@@ -436,18 +510,10 @@ async fn get_basalt_status(app: AppHandle, state: State<'_, AppState>) -> Result
     let url = status_url(saved_url.as_deref(), &disk);
 
     let (spawned, uptime) = {
-        let mut basalt = state.basalt.lock().unwrap();
-        // Reap a dead child so a stopped server never reports "spawned".
-        if let Some(child) = basalt.child.as_mut() {
-            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                basalt.child = None;
-                basalt.started_at = None;
-            }
-        }
-        (
-            basalt.child.is_some(),
-            basalt.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
-        )
+        // Read shared status only: the monitor is the sole reaper, so polling
+        // can never steal the exit and lose the crash toast + auto-restart.
+        let basalt = state.basalt.lock().unwrap();
+        basalt_status_snapshot(&basalt)
     };
     let health_ok = basalt_health_ok(&url).await;
 
@@ -528,6 +594,9 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
     let supervisor_buffer = state.stderr_buffer.clone();
     tokio::spawn(async move {
         let mut attempts: u32 = 0;
+        // Set on every successful spawn; only a long enough session resets the
+        // failure streak (the spawn itself succeeds on an unreachable host).
+        let mut spawned_at = Some(Instant::now());
         loop {
             // Wait for the current child to exit (or for Stop to be requested).
             loop {
@@ -546,10 +615,12 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
                 }
             }
 
+            let session = spawned_at.map(|t| t.elapsed()).unwrap_or_default();
+            attempts = tunnel_next_attempt(attempts, session);
+
             // Relaunch until success or the attempt budget is spent.
             loop {
-                attempts += 1;
-                if attempts > 10 {
+                if attempts > TUNNEL_MAX_ATTEMPTS {
                     app_clone.emit("tunnel-restart-failed", "Туннель не восстанавливается (10 попыток)").ok();
                     let mut guard = tunnel_clone.lock().unwrap();
                     guard.active = false;
@@ -586,11 +657,12 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
                             return;
                         }
                         guard.child = Some(c);
-                        attempts = 0;
+                        spawned_at = Some(Instant::now());
                         break; // back to polling
                     }
                     Err(e) => {
                         eprintln!("Tunnel relaunch failed: {}", e);
+                        attempts += 1;
                     }
                 }
             }
@@ -632,14 +704,9 @@ fn tunnel_status_line(active: bool, uptime: u64) -> String {
 #[tauri::command]
 fn get_tunnel_status(state: State<'_, AppState>) -> Result<String, String> {
     let mut tunnel = state.tunnel.lock().unwrap();
-    // Reap a dead child so a finished ssh never reads as "running".
-    if let Some(child) = tunnel.child.as_mut() {
-        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-            tunnel.child = None;
-        }
-    }
+    let running = tunnel_running(&mut tunnel);
     Ok(tunnel_status_line(
-        tunnel.active,
+        running,
         tunnel.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
     ))
 }
@@ -2659,5 +2726,137 @@ Host other
         let err = read_basalt_config(bad.to_string_lossy().into_owned()).unwrap_err();
         assert!(err.contains("JSON"), "unexpected: {}", err);
         remove_dir(&dir);
+    }
+
+    /// Fake process for lifecycle tests. Tokio's spawn needs a runtime context.
+    #[cfg(unix)]
+    fn fake_child(script: &str) -> Child {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+    }
+
+    #[cfg(unix)]
+    fn reap_fake(mut child: Child) -> std::process::ExitStatus {
+        for _ in 0..500 {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("fake child did not exit");
+    }
+
+    #[test]
+    fn tunnel_attempts_count_consecutive_short_sessions() {
+        let short = Duration::from_secs(5);
+        // A spawn that dies quickly is one more consecutive failure.
+        assert_eq!(tunnel_next_attempt(0, short), 1);
+        assert_eq!(tunnel_next_attempt(9, short), 10);
+        assert!(tunnel_next_attempt(TUNNEL_MAX_ATTEMPTS, short) > TUNNEL_MAX_ATTEMPTS);
+        // Only a session that stayed up resets the budget.
+        assert_eq!(
+            tunnel_next_attempt(TUNNEL_MAX_ATTEMPTS, TUNNEL_HEALTHY_SESSION),
+            1
+        );
+        assert_eq!(tunnel_next_attempt(3, TUNNEL_HEALTHY_SESSION), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_status_follows_child_not_active() {
+        // `active` stays true during backoff, but a dead ssh must not read running.
+        let mut state = TunnelState {
+            active: true,
+            child: Some(fake_child("exit 1")),
+            ..Default::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tunnel_running(&mut state) {
+            assert!(Instant::now() < deadline, "fake ssh did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state.active);
+        assert!(state.child.is_none());
+
+        // A live child is running.
+        let mut live = TunnelState {
+            active: true,
+            child: Some(fake_child("sleep 5")),
+            ..Default::default()
+        };
+        assert!(tunnel_running(&mut live));
+        if let Some(mut c) = live.child.take() {
+            let _ = c.start_kill();
+            let _ = reap_fake(c);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn basalt_poll_cannot_steal_exit_from_monitor() {
+        let mut state = BasaltState {
+            active: true,
+            child: Some(fake_child("exit 1")),
+            ..Default::default()
+        };
+
+        // Frequent status polling must leave the child (and its exit) alone.
+        for _ in 0..20 {
+            let (active, _) = basalt_status_snapshot(&state);
+            assert!(active);
+            assert!(state.child.is_some());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // The monitor's reap sees the exit exactly once, so crash + restart survive.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = reap_basalt(&mut state) {
+                break status.expect("reap error");
+            }
+            assert!(Instant::now() < deadline, "fake basalt did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(1));
+        assert!(state.child.is_none());
+        assert!(state.active); // restart still pending
+        assert!(reap_basalt(&mut state).is_none());
+    }
+
+    #[test]
+    fn basalt_start_refused_during_backoff() {
+        // Backoff: child already gone, but a second supervisor must not start.
+        let backing_off = BasaltState {
+            active: true,
+            ..Default::default()
+        };
+        assert!(basalt_start_guard(&backing_off).is_err());
+        assert!(basalt_start_guard(&BasaltState::default()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn basalt_second_start_keeps_single_child() {
+        let mut state = BasaltState {
+            active: true,
+            child: Some(fake_child("sleep 5")),
+            ..Default::default()
+        };
+        assert!(basalt_start_guard(&state).is_err());
+        assert!(state.child.is_some(), "first child must stay the only one");
+        if let Some(mut c) = state.child.take() {
+            let _ = c.start_kill();
+            let _ = reap_fake(c);
+        }
     }
 }

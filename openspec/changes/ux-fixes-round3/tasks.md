@@ -243,3 +243,18 @@ interface AppSettings { basalt_path?: string; basalt_config_dir?: string;
 - [x] TUN-05/FLOW-01: `start_tunnel(config)` и сохранённый URL health-poll; тесты
       источника.
 - [x] DOC-01: даши убраны из новых файлов; `check_no_emoji.py` по ним зелёный.
+
+## Gate#2 rework (2026-12-14, critic findings 1-5)
+
+- [x] TUN-02: `attempts` считает последовательные неудачи; сброс только после
+      60 с живой сессии (`TUNNEL_HEALTHY_SESSION`), 10 попыток -> событие
+      `tunnel-restart-failed` + статус stopped; тест `tunnel_attempts_count_*`.
+- [x] TUN-03: статус туннеля из живой child (`tunnel_running`), мёртвый child
+      очищается; тест `tunnel_status_follows_child_not_active`.
+- [x] SYS-03 race: монитор единственный reaper (`reap_basalt`),
+      `get_basalt_status` читает `active` без `try_wait`; тест
+      `basalt_poll_cannot_steal_exit_from_monitor`.
+- [x] Basalt guard: `active` покрывает backoff, повторный Start -> Err; тесты
+      `basalt_start_refused_during_backoff`, `basalt_second_start_keeps_single_child`.
+- [x] CI: `cargo test --locked` вместо `--no-run`, шаг
+      `node scripts/check_status_parse.mjs`.
