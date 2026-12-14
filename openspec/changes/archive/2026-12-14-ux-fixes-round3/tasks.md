@@ -190,7 +190,7 @@ interface AppSettings { basalt_path?: string; basalt_config_dir?: string;
 - [x] D-1  Дельта `specs/basalt/spec.md`: MODIFIED REQ-basalt-002/-003/-004;
       ADDED REQ-basalt-008..016; явная замена канонических acceptance-примеров
       openspec/specs/basalt/spec.md:104-106 и :124-126. Готово в этом change.
-- [ ] D-2  При архиве (выполняется на шаге archive, не apply): merge поверх СУЩЕСТВУЮЩЕГО
+- [x] D-2  При архиве (выполняется на шаге archive, не apply): merge поверх СУЩЕСТВУЮЩЕГО
       `openspec/specs/basalt/spec.md` (REQ-basalt-001..007 уже слиты,
       history:140-141). Применить MODIFIED к REQ-002/-003/-004, добавить
       REQ-008..016, заменить acceptance :104-106/:124-126; не переписывать
@@ -267,3 +267,5 @@ interface AppSettings { basalt_path?: string; basalt_config_dir?: string;
       `tunnel_backoff_reads_restarting_and_stop_ends_it`.
 - [x] SYS-03 race: stale-монитор Basalt не перезаписывает чужой child
       (`b.child.is_some()` в guard после spawn).
+
+ARCHIVED: 2026-12-14

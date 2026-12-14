@@ -18,3 +18,23 @@ export function parseTunnelStatus(s: string): StatusInfo {
   if (s === "restarting") return { status: "restarting" };
   return { status: "stopped" };
 }
+
+function eventObject(payload: unknown): Record<string, unknown> | null {
+  return payload !== null && typeof payload === "object" && !Array.isArray(payload)
+    ? (payload as Record<string, unknown>)
+    : null;
+}
+
+export function formatTunnelRestarting(payload: unknown): string {
+  const raw = eventObject(payload)?.delay_secs;
+  const delay = typeof raw === "number" && Number.isFinite(raw) ? raw : 10;
+  return `Туннель упал, перезапуск через ${delay} секунд...`;
+}
+
+export function formatTunnelRestartFailed(payload: unknown): string {
+  const raw = eventObject(payload)?.attempts;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return `Туннель не восстановился после ${raw} попыток`;
+  }
+  return "Туннель не восстановился";
+}

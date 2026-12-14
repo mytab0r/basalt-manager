@@ -7,9 +7,10 @@ Desktop приложение (Tauri v2) для управления Basalt се�
 - **Basalt Server**: запуск/остановка (`basalt_path`, `basalt_config_dir` из config), авто-перезапуск с exponential backoff, отличие manual stop от crash
 - **Health check**: статус Basalt определяется HTTP GET на `basalt_url` (по умолчанию `http://127.0.0.1:8080/health`), а не тем, кто запустил процесс. Работает и для сервера, запущенного извне
 - **Reverse SSH tunnel**: universal (`ssh -N -T -R <remote_spec>`), настраивается через UI, не привязан к конкретному remote-сервису (9Router и т.п. — лишь примеры remote spec)
-- **Model Management**: поиск и grouped-браузер GGUF-моделей через HuggingFace API, скачивание с прогрессом, выбор локальной модели
+- **Model Management**: поиск и grouped-браузер `.basalt`-моделей через HuggingFace API (тег `basalt`, `filter=basalt`), скачивание явного файла с прогрессом, выбор локальной модели. Старые `.gguf` игнорируются, UI показывает об этом примечание
 - **Auto-updater**: `tauri-plugin-updater`, проверяет `latest.json` в GitHub releases, установка по кнопке
-- **Settings UI**: `basalt_path`, `basalt_config_dir`, `basalt_url`, параметры туннеля, выбор хоста из `~/.ssh/config`
+- **Settings UI**: `basalt_path`, `basalt_config_dir`, `basalt_config_file`, `basalt_api_key`, `basalt_env_path`, `basalt_url`, параметры туннеля, выбор хоста из `~/.ssh/config`
+- **Логи процессов**: панель на вкладке Server, ring buffer 2000 строк stdout+stderr обоих процессов, redaction API-ключа, polling 1с
 - **System Tray**: иконки статуса (running/stopped/restarting), hide-to-tray
 - **UI**: табы Сервер / Модели / Настройки, polling статуса каждые 3с
 
@@ -21,12 +22,17 @@ Desktop приложение (Tauri v2) для управления Basalt се�
 |---|---|---|---|
 | `basalt_path` | string | `basalt-server` | Путь/имя исполняемого файла Basalt |
 | `basalt_config_dir` | string | (none) | Рабочая директория процесса Basalt |
+| `basalt_config_file` | string | (none) | Явный путь к `basalt_config.json`; побеждает ручной `--config` в extra args и default `<basalt_config_dir>/basalt_config.json` |
+| `basalt_api_key` | string | (none) | API-ключ; при непустом значении Basalt запускается с `--api-key-file <config_dir>/basalt-manager/run/api-key.<pid>` (ключ не виден в process list); ручные `--api-key*` аргументы в extra args игнорируются |
+| `basalt_env_path` | string | (none) | PATH-префикс для запуска: разделённые части склеиваются с системным PATH (разделитель ОС: `;` Windows, `:` иначе) |
 | `basalt_url` | string | `http://127.0.0.1:8080/health` | URL health check |
 | `selected_model` | string | (none) | Выбранная локальная модель |
 | `tunnel.ssh_host` | string | (required) | `user@host` для reverse SSH |
 | `tunnel.ssh_port` | number | 22 | SSH порт |
 | `tunnel.remote_spec` | string | (required) | `-R` spec: `remote_ip:remote_port:local_ip:local_port`, напр. `172.19.0.1:8090:127.0.0.1:8080` |
 | `tunnel.keepalive_secs` | number | 30 | `ServerAliveInterval` |
+| `tunnel.restart_delay_secs` | number | 10 | Фиксированная пауза перед перезапуском туннеля, 1..3600 |
+| `tunnel.restart_max_attempts` | number | 0 | Лимит последовательных коротких сессий (<60с) до `tunnel-restart-failed`; 0 = без лимита, 0..1000 |
 
 Валидация `remote_spec` и `ssh_port` выполняется при сохранении (`save_settings`) и при запуске туннеля.
 
@@ -44,37 +50,42 @@ Desktop приложение (Tauri v2) для управления Basalt се�
 
 `check_update` использует `tauri-plugin-updater`: endpoint — `https://github.com/mytab0r/basalt-manager/releases/latest/download/latest.json`, подпись проверяется pubkey из `tauri.conf.json`. Если есть обновление — скачивает и устанавливает, затем перезапускает приложение. `createUpdaterArtifacts: true` в `tauri.conf.json`, так что release workflow генерирует updater-артефакты.
 
-## Tauri команды (21)
+## Tauri команды (24)
 
 ### Process Management
 - `start_basalt(config)` — запустить Basalt из переданного объекта настроек (тот же, что у `preview_basalt_launch`); использует `basalt_path`, `basalt_config_dir`, `basalt_extra_args`; авто-перезапуск при падении с exponential backoff (1с → 60с, до 10 попыток)
-- `preview_basalt_launch(config)` — `LaunchPreview { exe, dir, args, display, used_fallback }` из того же `launch_config`; `display` рендерит бэкенд
+- `preview_basalt_launch(config)`: `LaunchPreview { exe, dir, args, display, used_fallback, redacted, effective_config, ignored_manual_flags }` из того же `launch_config`; `display` рендерит бэкенд, маскируя значения `--api-key*`; при effective config `--model`/`--alias` в extra args отклоняются (ошибка в preview, Start disabled)
 - `stop_basalt()` — остановить (manual stop, без авто-перезапуска)
 - `get_basalt_status()` — health check → `online:<uptime>s` / `offline:0s` / `stopped`
 
 ### Tunnel Management
 - `start_tunnel()` — запустить universal reverse SSH туннель из config (`tunnel.*`)
 - `stop_tunnel()` — остановить туннель
-- `get_tunnel_status()` — `running:<uptime>s` / `stopped`
+- `get_tunnel_status()` — `running:<uptime>s` / `restarting` (supervisor жив, ssh между попытками) / `stopped`
 
 ### Model Management
-- `browse_models(limit?, models_dir?)` — популярные GGUF-модели HuggingFace, сгруппированные по family; записи сверяются с локальными файлами (`downloaded`, `exact_match`, `local_file`); ошибка скана не валит каталог (`local_scan_error`)
-- `search_models(query, limit?)` — поиск моделей (фильтр GGUF, т.к. Basalt работает на llama.cpp)
+- `browse_models(limit?, models_dir?)`: популярные `.basalt`-модели HuggingFace (тег `basalt`), сгруппированные по family; записи сверяются с локальными файлами (`downloaded`, `exact_match`, `local_file`); ошибка скана не валит каталог (`local_scan_error`)
+- `search_models(query, limit?)`: поиск `.basalt`-моделей (фильтр `basalt`)
 - `get_model_info(model_id)` — информация о модели
-- `download_model(model_id, models_dir?, overwrite)` — скачать GGUF: выбирает largest файл из siblings репо, пишет в `.part` и переименовывает по успеху; существующий файл без `overwrite` возвращает `Файл уже есть: <path>`; прогресс через event
-- `list_local_models(models_dir?)` — локальные `.gguf` рекурсивно (глубина 4, case-insensitive) из настроенной папки или `~/Downloads/basalt-models/`
+- `list_model_files(model_id)`: `.basalt` файлы репозитория (siblings); `model_id` валидируется allowlist-regex до сети
+- `download_model(model_id, rfilename, models_dir?, overwrite)`: скачать явный файл (выбор через `list_model_files`): `model_id` и `rfilename` валидируются до сети, точное совпадение с sibling проверяется до старта скачивания; пишет в `.part` (без resume; отмена активного скачивания не реализована, `.part` удаляется при ошибке потока), финализация атомарная: существующий dest откладывается в `<dest>.old.<nanos>`, при сбое восстанавливается (`recover_old_downloads`); локальное имя = basename, коллизия без `overwrite` возвращает `Файл уже есть: <path>`; прогресс через event
+- `list_local_models(models_dir?)`: локальные `.basalt` файлы рекурсивно (глубина 4, case-insensitive) из настроенной папки или `~/Downloads/basalt-models/`; перед сканом выполняется `recover_old_downloads` (восстановление из `.old.<nanos>`)
 - `get_models_dir(models_dir?)` — фактический путь и `exists`
 - `select_model(model_id)` — выбрать активную модель
 - `get_selected_model()` — текущая выбранная модель
 
 ### Basalt config file
 - `read_basalt_config(path)` — `{ path, value, stamp }`; восстанавливает `<path>.old.*` после сбоя Windows-записи
-- `write_basalt_config(path, value, stamp)` — атомарная запись (`tmp` + `sync_all` + `rename`), `.bak` per path, guard по mtime/size, проверка типов; возвращает новый `stamp`
+- `write_basalt_config(path, value, stamp)`: атомарная запись (`tmp` + `sync_all` + `rename`), `.bak` per path, guard по mtime/size, проверка типов; возвращает новый `stamp`; копирует права исходного `basalt_config.json` (принудительных 0600 нет). Права 0600/0700 относятся к файлам самого менеджера: `save_config_in` (`config.json` и его tmp на Unix 0600, каталоги config/run 0700 best-effort) и `write_api_key_file` (`api-key.<pid>` 0600)
 
 ### Settings
 - `get_settings()` — весь config.json
 - `save_settings(settings)` — merge (не replace) в config, с валидацией tunnel-полей
 - `list_ssh_hosts()` — хосты из `~/.ssh/config` (name/host/port/user)
+
+### Logs
+- `get_logs(since_seq?)`: строки `LogLine { seq, source, stream, text }` из ring buffer 2000 (stdout+stderr Basalt и ssh), с redaction секретов
+- `clear_logs()`: очистить буфер без сброса seq
 
 ### Update
 - `check_update()` — проверить и установить обновление
@@ -84,9 +95,9 @@ Desktop приложение (Tauri v2) для управления Basalt се�
 - `basalt-crashed` — процесс упал (не manual stop), идёт авто-перезапуск
 - `basalt-restarted` — авто-перезапуск удался
 - `basalt-restart-failed` — исчерпаны попытки авто-перезапуска
-- `tunnel-restarting` — туннель упал, перезапуск через 10 секунд
-- `tunnel-restart-failed` — туннель не восстановился (10 попыток)
-- `download-progress` — `{model_id, downloaded, total, percent}`
+- `tunnel-restarting`: туннель упал, перезапуск через `restart_delay_secs` (payload `{ delay_secs }`)
+- `tunnel-restart-failed`: туннель не восстановился (исчерпан `restart_max_attempts`; 0 = без лимита); payload `{ attempts, delay_secs }`
+- `download-progress` — `{model_id, downloaded, total, percent, file_name}`; `file_name` = basename файла, финальное событие приходит с `percent: 100`
 
 ## Структура проекта
 
@@ -119,6 +130,14 @@ basalt-manager/
 ├── STATUS.md             # текущее состояние (готово/TODO/известные проблемы)
 └── package.json
 ```
+
+## Панель конфига Basalt
+
+Форма строится по вендоренной схеме `src/data/basalt_config.schema.json` (208 уникальных имён, 370 путей для пустого конфига; проверка: `node scripts/check_basalt_schema.mjs`). Ограничения: файл должен быть строгим JSON, `//`-комментарии не поддерживаются (UI предупреждает); CLI-only параметры в файле не работают (UI показывает предупреждение).
+
+## CI limitations
+
+CI (`ci.yml`) запускается только на ubuntu; Windows job отсутствует. Windows-специфичные ветки (замена `config.json` через two-phase rename, rename/ACL) не исполняются в CI; части под `cfg(windows)` не компилируются в ubuntu-джобе. На Linux тестируются только чистые helpers с явными параметрами (`merge_env_path` с `;`/`:`, `ssh_args`, `api_key_file_name`). Живой Windows-прогон не выполнялся.
 
 ## Development
 
