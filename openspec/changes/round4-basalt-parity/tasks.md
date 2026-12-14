@@ -62,8 +62,8 @@ interface LaunchPreview { exe: string; dir: string | null; args: string[];
       до сети `validate_model_id` + `validate_rfilename_syntax`; после
       получения siblings - `validate_rfilename(rfilename, siblings)` до
       старта скачивания; локальное имя = basename; коллизия basename без
-      overwrite -> Err с путём существующего файла; без resume; `.part`
-      удаляется при отмене/ошибке; `finalize_download_with<F>(part, dest, old,
+      overwrite -> Err с путём существующего файла; без resume; отмена и
+      резюм не реализованы, `.part` удаляется при ошибке потока; `finalize_download_with<F>(part, dest, old,
       rename_fn)` (инъекция rename): dest exists -> rename dest ->
       `<dest>.old.<nanos>` (сбой первого -> dest не тронут, Err); rename part
       -> dest (сбой второго -> recovery old -> dest, Err с путём old); успех
@@ -222,12 +222,10 @@ interface LaunchPreview { exe: string; dir: string | null; args: string[];
 - [x] F-12 Убрать `.gguf` из продуктовых строк; `grep -rni "gguf"
       src/ src-tauri/src/lib.rs` пуст, кроме теста, что `.gguf`
       игнорируется, и ровно одной UI-строки уведомления "старые .gguf
-      игнорируются, Basalt использует .basalt" в `src/App.tsx`. UI verification: `npm run build`,
-      `node --experimental-strip-types scripts/check_config_helpers.mjs`,
-      UI-checklist из `/mnt/data/projects/basalt-manager/CLAUDE.md`
-      (Verification Protocol), скриншоты 375/768/1280, клавиатурный проход,
-      состояния picker/конфиг/логи; маппинг QA-10 (370/208/15/11/259/2/7/30)
-      и QA-11 (effective config/append/version/CLI-only).
+      игнорируются, Basalt использует .basalt" в `src/App.tsx`. Проверено:
+      `npm run build`, `node --experimental-strip-types scripts/check_config_helpers.mjs`,
+      `node scripts/check_basalt_schema.mjs`, `node scripts/check_status_parse.mjs`,
+      `grep -rni "gguf" src/`. UI-скриншоты и полный UI-checklist не приложены.
 
 ## Tests / verification
 
@@ -256,9 +254,11 @@ interface LaunchPreview { exe: string; dir: string | null; args: string[];
       Stop в паузе; max=3 три коротких -> failed; max=0 без failed; spawn
       error limit; healthy session reset 0 + снова max коротких; hand-edited
       `"abc"`/`-1`/`1.5`/`null` -> Err; toast payload delay. (частично: unit-level, без процессного stub)
-- [x] T-7  Логи: ring 2000/переполнение; `get_logs(since)`; clear не сбрасывает
+- [ ] T-7  Логи: ring 2000/переполнение; `get_logs(since)`; clear не сбрасывает
       seq; redaction raw, URL-encoded, `+`, короткий <6; shared secrets
       обновляется в save_settings/spawn/restart и очищается Stop.
+      (Частично: покрыто helper/unit-тестами; process-тесты lifecycle secrets/cleanup
+      для save_settings/spawn/restart/Stop не выполнены, backend дополняет helper-тесты.)
 - [x] T-8  Конфиг: пустой -> 370; задать `server.debug`, `models[0].model`,
       `engine.kv`; enum typed; anyOf/multi-type правила; array textarea JSON
       invalid -> ошибка; models [] -> entry; смена типа существующего ->
@@ -270,7 +270,8 @@ interface LaunchPreview { exe: string; dir: string | null; args: string[];
       siblings); picker requestSeq/stale, radiogroup keyboard, empty,
       size-less, collision, finalize success/existing/first-rename-fail/
       second-rename-fail/recovery sweep (`recover_old_downloads`: restore/
-      delete/nested/multiple old), no resume; family acceptance реальных имён
+      delete/nested/multiple old), no resume; отмена активного скачивания не
+      реализована (вне scope); family acceptance реальных имён
       (`Qwen4-35B-A3B-Q8_0`, `Qwen3.8-FN-Q8_0`, `Qwen3.8-FN-UD-IQ1_M`).
 - [ ] T-10 `models_dir`: после Save caption/список/каталог обновлены, до
       Save нет; old `.gguf` notice; `selected_model` не очищен. (Оставлено `[ ]`: регрессионная проверка есть только на code-level, `appliedModelsDir` guard, без UI-прогона.)

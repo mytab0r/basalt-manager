@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { parseBasaltStatus, parseTunnelStatus } from "../src/lib/status.ts";
+import {
+  parseBasaltStatus,
+  parseTunnelStatus,
+  formatTunnelRestarting,
+  formatTunnelRestartFailed,
+} from "../src/lib/status.ts";
 
 // Basalt vocabulary
 assert.deepEqual(parseBasaltStatus("online:12s"), { status: "online", uptime: 12 });
@@ -12,5 +17,19 @@ assert.deepEqual(parseTunnelStatus("running:12s"), { status: "running", uptime: 
 // Backoff: supervisor alive, ssh dead. Distinct from stopped so Stop stays shown.
 assert.deepEqual(parseTunnelStatus("restarting"), { status: "restarting" });
 assert.deepEqual(parseTunnelStatus("stopped"), { status: "stopped" });
+
+// Event payload formatting must not leak [object Object].
+assert.equal(
+  formatTunnelRestarting({ delay_secs: 15 }),
+  "Туннель упал, перезапуск через 15 секунд...",
+);
+assert.equal(formatTunnelRestarting({}), "Туннель упал, перезапуск через 10 секунд...");
+assert.equal(formatTunnelRestarting(null), "Туннель упал, перезапуск через 10 секунд...");
+assert.equal(
+  formatTunnelRestartFailed({ attempts: 3, delay_secs: 10 }),
+  "Туннель не восстановился после 3 попыток",
+);
+assert.equal(formatTunnelRestartFailed({}), "Туннель не восстановился");
+assert.ok(!formatTunnelRestartFailed({ attempts: 2, delay_secs: 5 }).includes("[object Object]"));
 
 console.log("status parse OK");

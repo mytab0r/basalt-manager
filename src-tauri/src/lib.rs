@@ -49,7 +49,9 @@ pub fn run() {
         ])
         .setup(|app| {
             if let Some(base) = dirs::config_dir() {
-                cleanup_stale_key_files(&base.join("basalt-manager").join("run"), SystemTime::now(), std::process::id());
+                let run_dir = base.join("basalt-manager").join("run");
+                cleanup_stale_key_files(&run_dir, SystemTime::now(), std::process::id());
+                remove_key_file(Some(&run_dir.join(api_key_file_name(std::process::id()))));
             }
             // Create tray menu
             let show_item = MenuItem::with_id(app, "show", "Показать", true, None::<&str>)?;
@@ -74,18 +76,17 @@ pub fn run() {
                     "quit" => {
                         // Kill spawned children first so they don't orphan.
                         if let Some(state) = app.try_state::<AppState>() {
-                            let key_file = {
+                            {
                                 let mut b = state.basalt.lock().unwrap();
                                 if let Some(mut child) = b.child.take() {
                                     let _ = child.start_kill();
                                 }
-                                b.key_file.take()
-                            };
-                            remove_key_file(key_file.as_deref());
+                                take_and_cleanup_key_file(&mut b);
+                            }
                             if let Some(mut child) = state.tunnel.lock().unwrap().child.take() {
                                 let _ = child.start_kill();
                             }
-                            state.secrets.write().unwrap().clear();
+                            clear_secrets(&state.secrets);
                         }
                         app.exit(0);
                     }
@@ -146,6 +147,9 @@ struct TunnelState {
     /// Launch config captured at start; the supervisor relaunches from this,
     /// not from the (possibly unsaved) disk config.
     launch: Option<TunnelLaunch>,
+    /// Generation id; incremented on start and stop. A stale supervisor exits
+    /// when its id no longer matches, so Stop + immediate Start cannot race.
+    session_id: u64,
 }
 
 /// A relaunch that dies sooner than this is a host-down flap, not a recovered
@@ -175,6 +179,20 @@ fn tunnel_running(state: &mut TunnelState) -> bool {
         state.child = None;
     }
     alive
+}
+
+fn tunnel_session_valid(state: &TunnelState, session_id: u64) -> bool {
+    state.active && state.session_id == session_id
+}
+
+/// Adopt a freshly spawned child only for the current live session with no
+/// existing child. On refusal returns the child so the caller can kill it.
+fn tunnel_adopt_child(state: &mut TunnelState, session_id: u64, child: Child) -> Result<(), Child> {
+    if !tunnel_session_valid(state, session_id) || state.child.is_some() {
+        return Err(child);
+    }
+    state.child = Some(child);
+    Ok(())
 }
 
 struct AppState {
@@ -539,12 +557,11 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
 
             if attempts >= 10 {
                 eprintln!("Basalt: max restart attempts reached");
-                let key_file = {
+                {
                     let mut b = basalt_clone.lock().unwrap();
                     b.active = false;
-                    b.key_file.take()
-                };
-                remove_key_file(key_file.as_deref());
+                    take_and_cleanup_key_file(&mut b);
+                }
                 update_tray_icon(&app_clone, "tray-stopped").ok();
                 app_clone.emit("basalt-restart-failed", "Max restart attempts reached").ok();
             }
@@ -571,7 +588,7 @@ async fn stop_basalt(state: State<'_, AppState>) -> Result<String, String> {
         let _ = child.kill().await;
     }
     remove_key_file(key_file.as_deref());
-    state.secrets.write().unwrap().clear();
+    clear_secrets(&state.secrets);
     if was_active {
         Ok("Basalt остановлен".to_string())
     } else {
@@ -760,6 +777,8 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
     if tunnel.active || tunnel.child.is_some() {
         return Err("Туннель уже запущен".to_string());
     }
+    tunnel.session_id = tunnel.session_id.wrapping_add(1);
+    let my_session = tunnel.session_id;
 
     let mut child = spawn_ssh(&launch).map_err(|e| format!("Не удалось запустить ssh: {}", e))?;
 
@@ -789,7 +808,7 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let mut guard = tunnel_clone.lock().unwrap();
-                if !guard.active {
+                if !tunnel_session_valid(&guard, my_session) {
                     return;
                 }
                 let exited = match guard.child.as_mut() {
@@ -806,6 +825,12 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
             failures = tunnel_next_attempt(failures, session);
 
             loop {
+                {
+                    let guard = tunnel_clone.lock().unwrap();
+                    if !tunnel_session_valid(&guard, my_session) {
+                        return;
+                    }
+                }
                 if launch.max_attempts > 0 && failures as u64 >= launch.max_attempts {
                     app_clone
                         .emit(
@@ -814,9 +839,11 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
                         )
                         .ok();
                     let mut guard = tunnel_clone.lock().unwrap();
-                    guard.active = false;
-                    guard.started_at = None;
-                    guard.launch = None;
+                    if guard.session_id == my_session {
+                        guard.active = false;
+                        guard.started_at = None;
+                        guard.launch = None;
+                    }
                     return;
                 }
                 app_clone
@@ -827,7 +854,7 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
                 let mut stopped = false;
                 for _ in 0..launch.delay_secs {
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                    if !tunnel_clone.lock().unwrap().active {
+                    if !tunnel_session_valid(&tunnel_clone.lock().unwrap(), my_session) {
                         stopped = true;
                         break;
                     }
@@ -835,18 +862,28 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
                 if stopped {
                     return;
                 }
+                {
+                    let guard = tunnel_clone.lock().unwrap();
+                    if !tunnel_session_valid(&guard, my_session) {
+                        return;
+                    }
+                }
 
                 match spawn_ssh(&launch) {
                     Ok(mut c) => {
                         spawn_log_drain(&mut c, supervisor_logs.clone(), supervisor_secrets.clone(), "ssh");
                         let mut guard = tunnel_clone.lock().unwrap();
-                        if !guard.active {
-                            let _ = c.start_kill();
-                            return;
+                        match tunnel_adopt_child(&mut guard, my_session, c) {
+                            Ok(()) => {
+                                spawned_at = Some(Instant::now());
+                                break; // back to polling
+                            }
+                            Err(mut c) => {
+                                drop(guard);
+                                let _ = c.start_kill();
+                                return;
+                            }
                         }
-                        guard.child = Some(c);
-                        spawned_at = Some(Instant::now());
-                        break; // back to polling
                     }
                     Err(e) => {
                         eprintln!("Tunnel relaunch failed: {}", e);
@@ -896,6 +933,7 @@ fn take_tunnel_for_stop(state: &mut TunnelState) -> (Option<Child>, bool) {
     state.active = false;
     state.started_at = None;
     state.launch = None;
+    state.session_id = state.session_id.wrapping_add(1);
     (state.child.take(), was_active)
 }
 
@@ -1083,21 +1121,14 @@ fn family_key(id: &str, tags: &[serde_json::Value]) -> String {
 /// family second. Returns (exact, local name). Exact overrides family.
 fn local_match(local: &[LocalModelInfo], repo_id: &str, tags: &[serde_json::Value]) -> Option<(bool, String)> {
     let repo_exact = normalize_model_key(repo_id);
-    let stem_of = |name: &str| -> String {
-        Path::new(name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(name)
-            .to_string()
-    };
     for l in local {
-        if normalize_model_key(&stem_of(&l.name)) == repo_exact {
+        if normalize_model_key(&l.name) == repo_exact {
             return Some((true, l.name.clone()));
         }
     }
     let repo_family = family_key(repo_id, tags);
     for l in local {
-        if family_key(&stem_of(&l.name), &[]) == repo_family {
+        if family_key(&l.name, &[]) == repo_family {
             return Some((false, l.name.clone()));
         }
     }
@@ -1792,6 +1823,16 @@ fn remove_key_file(path: Option<&Path>) {
     }
 }
 
+/// Take the stored key file path and remove the file (Stop/tray/exhaustion).
+fn take_and_cleanup_key_file(basalt: &mut BasaltState) {
+    let key_file = basalt.key_file.take();
+    remove_key_file(key_file.as_deref());
+}
+
+fn clear_secrets(secrets: &RwLock<Vec<String>>) {
+    secrets.write().unwrap().clear();
+}
+
 fn ensure_private_dir(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
     #[cfg(unix)]
@@ -1802,8 +1843,11 @@ fn ensure_private_dir(dir: &Path) {
 }
 
 /// Atomic write via tmp 0600 + sync + rename + set_permissions 0600; run and
-/// config directories 0700 on Unix (best effort).
-fn write_api_key_file(path: &Path, key: &str) -> Result<(), String> {
+/// config directories 0700 on Unix (best effort). `set_perms` is injected for tests.
+fn write_api_key_file_with<F>(path: &Path, key: &str, set_perms: F) -> Result<(), String>
+where
+    F: Fn(&Path) -> std::io::Result<()>,
+{
     let run_dir = path
         .parent()
         .ok_or_else(|| format!("Неверный путь файла ключа: {}", path.display()))?;
@@ -1838,17 +1882,33 @@ fn write_api_key_file(path: &Path, key: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    if cfg!(windows) {
+        let _ = std::fs::remove_file(path);
+    }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Не удалось записать {}: {}", path.display(), e));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("Не удалось выставить права {}: {}", path.display(), e))?;
+    if let Err(e) = set_perms(path) {
+        let _ = std::fs::remove_file(path);
+        return Err(format!("Не удалось выставить права {}: {}", path.display(), e));
     }
     Ok(())
+}
+
+fn write_api_key_file(path: &Path, key: &str) -> Result<(), String> {
+    write_api_key_file_with(path, key, |p| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = p;
+            Ok(())
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -2053,13 +2113,19 @@ fn manual_config_value(tokens: &[String]) -> Option<String> {
     None
 }
 
+/// Known CLI flag tokens. A value after `--api-key` may start with a single
+/// dash (e.g. `-secret123`); only a known flag token stops it being the value.
+fn is_known_flag(tok: &str) -> bool {
+    tok.starts_with("--") || matches!(tok, "-N" | "-T" | "-p" | "-R" | "serve")
+}
+
 fn manual_api_key_value(tokens: &[String]) -> Option<String> {
     let mut i = 0;
     while i < tokens.len() {
         let tok = &tokens[i];
         if tok == "--api-key" {
             if let Some(next) = tokens.get(i + 1) {
-                if !next.starts_with('-') && !next.is_empty() {
+                if !next.is_empty() && !is_known_flag(next) {
                     return Some(next.clone());
                 }
             }
@@ -2100,7 +2166,7 @@ fn mask_api_key_args(args: &[String]) -> (Vec<String>, bool) {
         let a = &args[i];
         if a == "--api-key" {
             out.push(a.clone());
-            if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+            if i + 1 < args.len() && !is_known_flag(&args[i + 1]) && !args[i + 1].is_empty() {
                 out.push("[REDACTED]".to_string());
                 redacted = true;
                 i += 2;
@@ -2377,12 +2443,7 @@ fn save_config_in(path: &Path, config: &serde_json::Value) -> Result<(), String>
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if cfg!(windows) {
-        two_phase_rename(&tmp, path)?;
-    } else if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Не удалось записать {}: {}", path.display(), e));
-    }
+    commit_config_replacement(&tmp, path, cfg!(windows))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2390,6 +2451,19 @@ fn save_config_in(path: &Path, config: &serde_json::Value) -> Result<(), String>
             .map_err(|e| format!("Не удалось выставить права {}: {}", path.display(), e))?;
     }
     Ok(())
+}
+
+/// Windows cannot rename over an existing file: two-phase swap only when dest
+/// exists. A missing dest (first Save) is a plain rename.
+fn commit_config_replacement(tmp: &Path, path: &Path, windows: bool) -> Result<(), String> {
+    if windows && path.exists() {
+        two_phase_rename(tmp, path)
+    } else {
+        std::fs::rename(tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(tmp);
+            format!("Не удалось записать {}: {}", path.display(), e)
+        })
+    }
 }
 
 fn save_config(config: &serde_json::Value) -> Result<(), String> {
@@ -4473,5 +4547,194 @@ Host other
             &serde_json::json!({"models": [{"model": "a.basalt"}]}),
             &serde_json::json!({"models": []})
         ).is_err());
+    }
+
+    // ==================== gate#2 backend fixes ====================
+
+    #[test]
+    fn commit_config_replacement_windows_missing_dest() {
+        let dir = test_dir("commit-cfg-win-absent");
+        let tmp = dir.join("config.json.tmp");
+        let path = dir.join("config.json");
+        std::fs::write(&tmp, b"{}").unwrap();
+        assert!(!path.exists());
+        // windows=true with absent dest must plain-rename, not fail two-phase.
+        commit_config_replacement(&tmp, &path, true).unwrap();
+        assert!(path.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        assert!(!tmp.exists());
+
+        // Existing dest on windows uses two_phase_rename and replaces.
+        let tmp2 = dir.join("config.json.tmp2");
+        std::fs::write(&tmp2, b"{\"v\":2}").unwrap();
+        commit_config_replacement(&tmp2, &path, true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"v\":2}");
+        assert!(!tmp2.exists());
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn catalog_local_match_dotted_names_and_exact() {
+        let family_local = vec![local("Qwen3.8-Flash-Next-Q8_0")];
+        let groups = build_catalog(
+            vec![(model_info("org/Qwen3.8-Flash-Next-Basalt", 100), vec![])],
+            Some(&family_local),
+        );
+        let m = &groups[0].models[0];
+        assert!(m.downloaded, "Flash-Next family local must match");
+        assert!(!m.exact_match);
+        assert_eq!(m.local_file.as_deref(), Some("Qwen3.8-Flash-Next-Q8_0.basalt"));
+
+        // FN is not a false exact/family badge for Flash-Next.
+        let fn_local = vec![local("Qwen3.8-FN-Q8_0")];
+        let groups = build_catalog(
+            vec![(model_info("jesdga/Qwen3.8-Flash-Next-Basalt", 100), vec![])],
+            Some(&fn_local),
+        );
+        assert!(!groups[0].models[0].downloaded);
+        assert!(!groups[0].downloaded);
+
+        // Dotted exact match.
+        let exact_local = vec![local("Model.v1")];
+        let groups = build_catalog(
+            vec![(model_info("org/Model.v1-Basalt", 100), vec![])],
+            Some(&exact_local),
+        );
+        let m = &groups[0].models[0];
+        assert!(m.downloaded);
+        assert!(m.exact_match);
+        assert_eq!(m.local_file.as_deref(), Some("Model.v1.basalt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_session_race_stop_then_start() {
+        // Old supervisor started with session_id 1 and is in backoff.
+        let mut state = TunnelState { active: true, session_id: 1, ..Default::default() };
+        // Stop increments session id; immediate Start increments again and installs new child.
+        let (old_child, was_active) = take_tunnel_for_stop(&mut state);
+        assert!(old_child.is_none());
+        assert!(was_active);
+        assert_eq!(state.session_id, 2);
+        state.session_id = state.session_id.wrapping_add(1);
+        state.active = true;
+        let my_new = state.session_id;
+        assert_eq!(my_new, 3);
+        let new_child = fake_child("sleep 5");
+        assert!(tunnel_adopt_child(&mut state, my_new, new_child).is_ok());
+        assert!(state.child.is_some());
+
+        // Old supervisor wakes from sleep: invalid session, must not spawn/adopt/overwrite.
+        assert!(!tunnel_session_valid(&state, 1));
+        // Simulated old spawn result cannot be adopted into new session.
+        let stale_child = fake_child("sleep 5");
+        match tunnel_adopt_child(&mut state, 1, stale_child) {
+            Err(mut c) => {
+                let _ = c.start_kill();
+                let _ = reap_fake(c);
+            }
+            Ok(()) => panic!("stale supervisor must not adopt child"),
+        }
+        assert!(state.child.is_some(), "new child stays intact");
+        // Current session with existing child also refuses a second child.
+        let extra_child = fake_child("sleep 5");
+        match tunnel_adopt_child(&mut state, my_new, extra_child) {
+            Err(mut c) => {
+                let _ = c.start_kill();
+                let _ = reap_fake(c);
+            }
+            Ok(()) => panic!("must not replace existing child"),
+        }
+        if let Some(mut c) = state.child.take() {
+            let _ = c.start_kill();
+            let _ = reap_fake(c);
+        }
+    }
+
+    #[test]
+    fn key_file_cleanup_lifecycle_paths() {
+        let dir = test_dir("key-cleanup");
+        let make = |name: &str| -> PathBuf {
+            let p = dir.join(name);
+            std::fs::write(&p, b"secret").unwrap();
+            p
+        };
+        // spawn error cleanup by path
+        let spawn_err = make("api-key.spawn");
+        remove_key_file(Some(&spawn_err));
+        assert!(!spawn_err.exists());
+        // Stop cleanup via state helper
+        let stop_file = make("api-key.stop");
+        let mut b = BasaltState { key_file: Some(stop_file.clone()), ..Default::default() };
+        take_and_cleanup_key_file(&mut b);
+        assert!(!stop_file.exists());
+        assert!(b.key_file.is_none());
+        // supervisor exhaustion cleanup via state helper
+        let exhausted = make("api-key.exhausted");
+        let mut b = BasaltState { key_file: Some(exhausted.clone()), ..Default::default() };
+        take_and_cleanup_key_file(&mut b);
+        assert!(!exhausted.exists());
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn save_settings_secrets_update_and_stop_clear() {
+        let secrets = RwLock::new(vec![]);
+        let saved = serde_json::json!({"basalt_api_key": "sk-saved123"});
+        set_secrets_from_config(&secrets, &saved);
+        assert_eq!(secrets.read().unwrap().clone(), vec!["sk-saved123".to_string()]);
+        let respawn = serde_json::json!({"basalt_api_key": "sk-saved123", "basalt_extra_args": "--api-key manual123"});
+        set_secrets_from_config(&secrets, &respawn);
+        assert_eq!(
+            secrets.read().unwrap().clone(),
+            vec!["sk-saved123".to_string(), "manual123".to_string()]
+        );
+        clear_secrets(&secrets);
+        assert!(secrets.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn write_api_key_file_permission_error_removes_file_and_rewrite() {
+        let dir = test_dir("key-write-perm");
+        let path = dir.join("api-key.9");
+        let write_ok = |p: &Path| Ok(());
+        write_api_key_file_with(&path, "first", write_ok).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
+        // Sequential rewrite replaces content.
+        write_api_key_file_with(&path, "second", write_ok).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second\n");
+        // Failure after rename removes secret file.
+        let err = write_api_key_file_with(&path, "third", |_p| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "chmod denied"))
+        })
+        .unwrap_err();
+        assert!(err.contains("права"), "{}", err);
+        assert!(!path.exists(), "secret file removed on chmod failure");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn preview_masks_api_key_starting_with_dash() {
+        let cfg = serde_json::json!({"basalt_extra_args": "--api-key -secret123 --port 1"});
+        let pv = preview_basalt_launch(cfg.clone()).unwrap();
+        assert_eq!(pv.args, vec!["--api-key", "[REDACTED]", "--port", "1"]);
+        assert!(pv.redacted);
+        assert!(!pv.display.contains("-secret123"), "{}", pv.display);
+        assert_eq!(secrets_from_config(&cfg), vec!["-secret123".to_string()]);
+        let lc = launch_config(&cfg);
+        assert_eq!(lc.api_key.as_deref(), Some("-secret123"));
+        // Known flag right after --api-key is not treated as its value.
+        let flag_next = serde_json::json!({"basalt_extra_args": "--api-key --port 1"});
+        let pv2 = preview_basalt_launch(flag_next.clone()).unwrap();
+        assert_eq!(pv2.args, vec!["--api-key", "--port", "1"]);
+        assert!(!pv2.redacted);
+        assert!(secrets_from_config(&flag_next).is_empty());
     }
 }

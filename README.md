@@ -61,14 +61,14 @@ Desktop приложение (Tauri v2) для управления Basalt се�
 ### Tunnel Management
 - `start_tunnel()` — запустить universal reverse SSH туннель из config (`tunnel.*`)
 - `stop_tunnel()` — остановить туннель
-- `get_tunnel_status()` — `running:<uptime>s` / `stopped`
+- `get_tunnel_status()` — `running:<uptime>s` / `restarting` (supervisor жив, ssh между попытками) / `stopped`
 
 ### Model Management
 - `browse_models(limit?, models_dir?)`: популярные `.basalt`-модели HuggingFace (тег `basalt`), сгруппированные по family; записи сверяются с локальными файлами (`downloaded`, `exact_match`, `local_file`); ошибка скана не валит каталог (`local_scan_error`)
 - `search_models(query, limit?)`: поиск `.basalt`-моделей (фильтр `basalt`)
 - `get_model_info(model_id)` — информация о модели
 - `list_model_files(model_id)`: `.basalt` файлы репозитория (siblings); `model_id` валидируется allowlist-regex до сети
-- `download_model(model_id, rfilename, models_dir?, overwrite)`: скачать явный файл (выбор через `list_model_files`): `model_id` и `rfilename` валидируются до сети, точное совпадение с sibling проверяется до старта скачивания; пишет в `.part` (без resume), финализация атомарная: существующий dest откладывается в `<dest>.old.<nanos>`, при сбое восстанавливается (`recover_old_downloads`); локальное имя = basename, коллизия без `overwrite` возвращает `Файл уже есть: <path>`; прогресс через event
+- `download_model(model_id, rfilename, models_dir?, overwrite)`: скачать явный файл (выбор через `list_model_files`): `model_id` и `rfilename` валидируются до сети, точное совпадение с sibling проверяется до старта скачивания; пишет в `.part` (без resume; отмена активного скачивания не реализована, `.part` удаляется при ошибке потока), финализация атомарная: существующий dest откладывается в `<dest>.old.<nanos>`, при сбое восстанавливается (`recover_old_downloads`); локальное имя = basename, коллизия без `overwrite` возвращает `Файл уже есть: <path>`; прогресс через event
 - `list_local_models(models_dir?)`: локальные `.basalt` файлы рекурсивно (глубина 4, case-insensitive) из настроенной папки или `~/Downloads/basalt-models/`; перед сканом выполняется `recover_old_downloads` (восстановление из `.old.<nanos>`)
 - `get_models_dir(models_dir?)` — фактический путь и `exists`
 - `select_model(model_id)` — выбрать активную модель
@@ -76,7 +76,7 @@ Desktop приложение (Tauri v2) для управления Basalt се�
 
 ### Basalt config file
 - `read_basalt_config(path)` — `{ path, value, stamp }`; восстанавливает `<path>.old.*` после сбоя Windows-записи
-- `write_basalt_config(path, value, stamp)`: атомарная запись (`tmp` + `sync_all` + `rename`), `.bak` per path, guard по mtime/size, проверка типов; возвращает новый `stamp`; на Unix config.json и tmp всегда 0600, каталоги config/run 0700
+- `write_basalt_config(path, value, stamp)`: атомарная запись (`tmp` + `sync_all` + `rename`), `.bak` per path, guard по mtime/size, проверка типов; возвращает новый `stamp`; копирует права исходного `basalt_config.json` (принудительных 0600 нет). Права 0600/0700 относятся к файлам самого менеджера: `save_config_in` (`config.json` и его tmp на Unix 0600, каталоги config/run 0700 best-effort) и `write_api_key_file` (`api-key.<pid>` 0600)
 
 ### Settings
 - `get_settings()` — весь config.json
@@ -96,8 +96,8 @@ Desktop приложение (Tauri v2) для управления Basalt се�
 - `basalt-restarted` — авто-перезапуск удался
 - `basalt-restart-failed` — исчерпаны попытки авто-перезапуска
 - `tunnel-restarting`: туннель упал, перезапуск через `restart_delay_secs` (payload `{ delay_secs }`)
-- `tunnel-restart-failed`: туннель не восстановился (исчерпан `restart_max_attempts`; 0 = без лимита)
-- `download-progress` — `{model_id, downloaded, total, percent}`
+- `tunnel-restart-failed`: туннель не восстановился (исчерпан `restart_max_attempts`; 0 = без лимита); payload `{ attempts, delay_secs }`
+- `download-progress` — `{model_id, downloaded, total, percent, file_name}`; `file_name` = basename файла, финальное событие приходит с `percent: 100`
 
 ## Структура проекта
 
@@ -137,7 +137,7 @@ basalt-manager/
 
 ## CI limitations
 
-CI (`ci.yml`) запускается только на ubuntu. Windows-ветки кода не компилируются и не тестируются в CI; Windows-логика покрыта чистыми unit-функциями, проверенными на Linux. Живой Windows-прогон не выполнялся.
+CI (`ci.yml`) запускается только на ubuntu; Windows job отсутствует. Windows-специфичные ветки (замена `config.json` через two-phase rename, rename/ACL) не исполняются в CI; части под `cfg(windows)` не компилируются в ubuntu-джобе. На Linux тестируются только чистые helpers с явными параметрами (`merge_env_path` с `;`/`:`, `ssh_args`, `api_key_file_name`). Живой Windows-прогон не выполнялся.
 
 ## Development
 

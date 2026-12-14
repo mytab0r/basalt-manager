@@ -6,7 +6,13 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Listbox } from "@/components/ui/listbox";
 import { Tooltip } from "@/components/ui/tooltip";
-import { parseBasaltStatus, parseTunnelStatus, type StatusInfo } from "@/lib/status";
+import {
+  parseBasaltStatus,
+  parseTunnelStatus,
+  formatTunnelRestarting,
+  formatTunnelRestartFailed,
+  type StatusInfo,
+} from "@/lib/status";
 import { schemaFields, type SchemaField } from "@/lib/basaltSchema";
 import {
   setAtPath,
@@ -470,12 +476,11 @@ function App() {
         lastDownloadedFileRef.current = event.payload.file_name;
       }
     });
-    const unlistenTunnelFailed = listen<string>("tunnel-restart-failed", (event) => {
-      showEvent(`Туннель не восстановился: ${event.payload}`);
+    const unlistenTunnelFailed = listen<unknown>("tunnel-restart-failed", (event) => {
+      showEvent(formatTunnelRestartFailed(event.payload));
     });
-    const unlistenTunnelRestarting = listen<{ delay_secs?: number }>("tunnel-restarting", (event) => {
-      const delay = typeof event.payload?.delay_secs === "number" ? event.payload.delay_secs : 10;
-      showEvent(`Туннель упал, перезапуск через ${delay} секунд...`);
+    const unlistenTunnelRestarting = listen<unknown>("tunnel-restarting", (event) => {
+      showEvent(formatTunnelRestarting(event.payload));
     });
     const unlistenConfigCorrupted = listen<string>("config-corrupted", () => {
       showEvent("Файл настроек повреждён, восстановлен из бэкапа");
@@ -532,6 +537,7 @@ function App() {
   useEffect(() => {
     const seq = ++previewSeq.current;
     setPreviewPending(true);
+    setPreviewError(null);
     const timer = setTimeout(() => {
       invoke<LaunchPreview>("preview_basalt_launch", { config: settings })
         .then((p) => {
@@ -541,6 +547,7 @@ function App() {
         })
         .catch((e) => {
           if (seq !== previewSeq.current) return;
+          setPreview(null);
           setPreviewError(humanError(e, "Не удалось построить предпросмотр"));
         })
         .finally(() => {
@@ -633,8 +640,10 @@ function App() {
 
   // ---------- Basalt config panel (REQ-basalt-010/015/021) ----------
   const derivedEffectiveConfig = deriveExplicitManualConfig(settings);
-  const effectiveConfigPath =
-    !previewPending && preview ? (preview.effective_config ?? derivedEffectiveConfig) : derivedEffectiveConfig;
+  const freshPreview = !previewPending && !previewError ? preview : null;
+  const effectiveConfigPath = freshPreview
+    ? (freshPreview.effective_config ?? derivedEffectiveConfig)
+    : derivedEffectiveConfig;
   const resolvedConfigPath = configPath || effectiveConfigPath;
   // Save is only allowed for the file actually loaded for the current path.
   const configPathsMatch =
@@ -2194,32 +2203,32 @@ function App() {
                       className="rounded-md border border-edge bg-sunken p-2 text-xs font-mono whitespace-pre-wrap break-all"
                       aria-live="polite"
                     >
-                      {previewPending && !preview ? "вычисляется..." : preview?.display ?? ""}
+                      {previewPending ? "вычисляется..." : freshPreview?.display ?? ""}
                     </pre>
                     {previewError && <p className="text-sm text-error" role="alert">{previewError}</p>}
-                    {preview?.used_fallback && (
+                    {freshPreview?.used_fallback && (
                       <p className="text-sm text-warning" role="alert">
                         Кавычки не закрыты: параметры разобраны без учёта кавычек
                       </p>
                     )}
-                    {preview?.ignored_manual_flags?.some((f) => f.startsWith("--api-key")) && (
+                    {freshPreview?.ignored_manual_flags?.some((f) => f.startsWith("--api-key")) && (
                       <p className="text-sm text-warning" role="status">
                         Ручной ключ в аргументах игнорируется, используется поле
                       </p>
                     )}
-                    {preview?.ignored_manual_flags?.includes("--config") && (
+                    {freshPreview?.ignored_manual_flags?.includes("--config") && (
                       <p className="text-sm text-warning" role="status">
                         Ручной --config игнорируется, используется effective config
                       </p>
                     )}
-                    {preview?.redacted && (
+                    {freshPreview?.redacted && (
                       <p className="text-xs text-muted">Значение ключа в аргументах заменено на [REDACTED].</p>
                     )}
                     <p className="text-xs text-muted">
                       Эффективный конфиг передаётся как --config; при нём --model и --alias отклоняются.
                     </p>
-                    {preview && !preview.dir && <p className="text-xs text-muted">cwd наследуется.</p>}
-                    {preview?.dir && !isAbsolutePath(preview.exe) && (
+                    {freshPreview && !freshPreview.dir && <p className="text-xs text-muted">cwd наследуется.</p>}
+                    {freshPreview?.dir && !isAbsolutePath(freshPreview.exe) && (
                       <p className="text-xs text-muted">
                         На Windows относительный путь exe резолвится от cwd приложения, а не от папки конфига.
                       </p>
@@ -2650,6 +2659,17 @@ function ModelFilePicker({
     requestAnimationFrame(() => optionRefs.current[idx]?.focus());
   }, [picker.loading, picker.files, picker.selected]);
 
+  useEffect(() => {
+    const handleDocumentKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", handleDocumentKeyDown);
+    return () => document.removeEventListener("keydown", handleDocumentKeyDown);
+  }, [onClose]);
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
     const len = picker.files.length;
     if (len === 0) return;
@@ -2678,15 +2698,7 @@ function ModelFilePicker({
   };
 
   return (
-    <div
-      className="rounded-md border border-edge bg-card p-3 flex flex-col gap-2"
-      onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          onClose();
-        }
-      }}
-    >
+    <div className="rounded-md border border-edge bg-card p-3 flex flex-col gap-2">
       {picker.loading ? (
         <p className="text-sm text-muted" role="status">Загрузка файлов...</p>
       ) : picker.error ? (
@@ -2737,28 +2749,30 @@ function ModelFilePicker({
               );
             })}
           </div>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              onClick={() => {
-                if (picker.selected) onDownloadPicked(picker.modelId, picker.selected);
-              }}
-              disabled={!picker.selected || busy}
-              aria-busy={busy}
-            >
-              {busy ? (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <Download className="h-4 w-4" aria-hidden="true" />
-              )}
-              {busy ? "Скачивание..." : "Скачать выбранный"}
-            </Button>
-            <Button size="sm" variant="secondary" onClick={onClose}>
-              Закрыть
-            </Button>
-          </div>
         </>
       )}
+      <div className="flex flex-wrap gap-2">
+        {!picker.loading && !picker.error && picker.files.length > 0 && (
+          <Button
+            size="sm"
+            onClick={() => {
+              if (picker.selected) onDownloadPicked(picker.modelId, picker.selected);
+            }}
+            disabled={!picker.selected || busy}
+            aria-busy={busy}
+          >
+            {busy ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="h-4 w-4" aria-hidden="true" />
+            )}
+            {busy ? "Скачивание..." : "Скачать выбранный"}
+          </Button>
+        )}
+        <Button size="sm" variant="secondary" onClick={onClose}>
+          Закрыть
+        </Button>
+      </div>
     </div>
   );
 }

@@ -1,5 +1,63 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { schemaFields, RU_HINTS, FALLBACK_DESCRIPTION } from "../src/lib/basaltSchema.ts";
+
+const SCHEMA_SHA256 = "918f75c04c4b34e5d9c2306328db52c19a825fdaa6170cdd76a618ae6641863f";
+const schemaBytes = readFileSync(new URL("../src/data/basalt_config.schema.json", import.meta.url));
+assert.equal(createHash("sha256").update(schemaBytes).digest("hex"), SCHEMA_SHA256, "schema sha256");
+
+const expectedNoDesc = [
+  "engine.diag-gpu-ref",
+  "engine.diag-gpu-trace",
+  "engine.diag-sleep-refuse",
+  "models[].diag-gpu-ref",
+  "models[].diag-gpu-trace",
+  "models[].diag-sleep-refuse",
+  "version",
+];
+
+// Independent walk of the raw vended JSON (no schemaFields): block counts and
+// rows without description must agree with the resolver output below.
+const raw = JSON.parse(schemaBytes.toString("utf8"));
+const defs = raw.$defs ?? {};
+const allOfProps = (container) => {
+  const props = {};
+  for (const part of container?.allOf ?? []) {
+    const name = typeof part.$ref === "string" ? part.$ref.split("/").pop() : "";
+    const def = name ? defs[name] : null;
+    if (def?.properties) Object.assign(props, def.properties);
+  }
+  return props;
+};
+const rawEntries = [];
+if (raw.properties.version) rawEntries.push({ path: "version", node: raw.properties.version });
+for (const [k, v] of Object.entries(raw.properties.server?.properties ?? {})) {
+  rawEntries.push({ path: `server.${k}`, node: v });
+}
+const engineRawProps = {
+  ...(raw.properties.engine?.properties ?? {}),
+  ...allOfProps(raw.properties.engine),
+};
+for (const [k, v] of Object.entries(engineRawProps)) rawEntries.push({ path: `engine.${k}`, node: v });
+const modelsItem = raw.properties.models?.items ?? {};
+const modelsRawProps = { ...(modelsItem.properties ?? {}), ...allOfProps(modelsItem) };
+for (const [k, v] of Object.entries(modelsRawProps)) {
+  rawEntries.push({ path: `models[0].${k}`, node: v });
+}
+const rawBlocks = { version: 0, server: 0, engine: 0, models: 0 };
+for (const { path } of rawEntries) {
+  if (path === "version") rawBlocks.version++;
+  else if (path.startsWith("server.")) rawBlocks.server++;
+  else if (path.startsWith("engine.")) rawBlocks.engine++;
+  else if (path.startsWith("models[0].")) rawBlocks.models++;
+}
+assert.deepEqual(rawBlocks, { version: 1, server: 43, engine: 162, models: 164 }, "raw JSON 1/43/162/164");
+const rawNoDesc = rawEntries
+  .filter(({ node }) => typeof node.description !== "string" || node.description.trim() === "")
+  .map(({ path }) => path.replace(/^models\[0\]\./, "models[]."))
+  .sort();
+assert.deepEqual(rawNoDesc, expectedNoDesc, "raw JSON exactly 7 no-description rows");
 
 const fields = schemaFields({});
 assert.equal(fields.length, 370, "total paths");
@@ -62,15 +120,6 @@ assert.equal(constFields[0].path, "version", "const path is version");
 assert.equal(constFields[0].constValue, 2, "version const is 2");
 
 const noDesc = fields.filter((f) => !f.hasDescription);
-const expectedNoDesc = [
-  "engine.diag-gpu-ref",
-  "engine.diag-gpu-trace",
-  "engine.diag-sleep-refuse",
-  "models[].diag-gpu-ref",
-  "models[].diag-gpu-trace",
-  "models[].diag-sleep-refuse",
-  "version",
-];
 assert.deepEqual(
   noDesc.map((f) => f.registryPath).sort(),
   expectedNoDesc,

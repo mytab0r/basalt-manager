@@ -63,7 +63,7 @@
   (size-less `size_bytes=0` в конце), явный выбор файла; allowlist-валидация
   `model_id` и синтаксиса `rfilename` до сети, точное совпадение с sibling
   после получения списка; атомарная финализация `.old.<nanos>` с recovery
-  sweep без resume.
+  sweep без resume и без отмены активного скачивания.
 - Запуск: `basalt_config_file`, `basalt_api_key`, `basalt_env_path`;
   effective config: `basalt_config_file` (поле) > ручной `--config` из extra
   args (manual побеждает default, но не поле) > существующий
@@ -94,8 +94,10 @@
   сами `.ps1` в репо не кладутся.
 
 ### Out of scope
-- Resume/HTTP Range для 70..192 GB: повтор начинает заново; `.part` не
-  resumable и удаляется при отмене/ошибке. Это явный лимит.
+- Resume/HTTP Range для 70..192 GB и отмена активного скачивания (команды
+  cancel нет): повтор начинает заново; `.part` не resumable и удаляется при
+  ошибке потока (при закрытии/убийстве процесса `.part` может остаться). Это
+  явный лимит.
 - Автоматическая передача `--model` из `selected_model`.
 - OS keyring для секрета (новая зависимость).
 - Отдельные UI-кнопки add/remove элементов массивов: существующие массивы
@@ -222,8 +224,8 @@
 - QA-13: Скачивание: `.part`, при существующем dest двухфазный rename через
   `.old.<nanos>` с восстановлением `.old` при ошибке (тесты через инъекцию
   rename: успех/существующий/сбой 1-го/сбой 2-го/recovery); `.part`
-  удаляется при отмене/ошибке; resume нет (70..192 GB, повтор с нуля) - явно
-  в spec/proposal.
+  удаляется при ошибке потока; отмена активного скачивания и resume не
+  реализованы (70..192 GB, повтор с нуля) - явно в spec/proposal.
 - QA-14: Windows-логика тестируется на Linux чистыми функциями с явным
   разделителем (`merge_env_path(existing, configured, sep)`, `ssh_args`,
   `api_key_file_name(pid)`); `cfg(unix)` только права; cfg(windows)-тестов
