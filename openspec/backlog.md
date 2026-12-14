@@ -2,7 +2,7 @@
 
 ## Findings from audits
 
-Из use-case audit 2026-12-14 (`openspec/changes/ux-fixes-round3/reviews/usecase-audit-2026-12-14.md`). Формат: суть, id (audit-file:line).
+Из use-case audit 2026-12-14 (`openspec/changes/archive/2026-12-14-ux-fixes-round3/reviews/usecase-audit-2026-12-14.md`). Формат: суть, id (audit-file:line).
 
 ### Server
 

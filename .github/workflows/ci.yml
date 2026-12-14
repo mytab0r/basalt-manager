@@ -99,6 +99,12 @@ jobs:
       - name: Status parse check
         run: node scripts/check_status_parse.mjs
 
+      - name: Basalt schema check
+        run: node scripts/check_basalt_schema.mjs
+
+      - name: Config helpers check
+        run: node --experimental-strip-types scripts/check_config_helpers.mjs
+
       - name: Rust tests
         working-directory: src-tauri
         run: cargo test --locked

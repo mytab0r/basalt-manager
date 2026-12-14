@@ -1,6 +1,7 @@
 use std::collections::{HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State, tray::TrayIconBuilder, menu::{Menu, MenuItem}, image::Image};
 use tokio::process::{Child, Command};
@@ -16,7 +17,8 @@ pub fn run() {
         .manage(AppState {
             basalt: Arc::new(Mutex::new(BasaltState::default())),
             tunnel: Arc::new(Mutex::new(TunnelState::default())),
-            stderr_buffer: Arc::new(Mutex::new(VecDeque::new())),
+            logs: Arc::new(Mutex::new(LogBuffer::new())),
+            secrets: Arc::new(RwLock::new(Vec::new())),
             config_backups: Arc::new(Mutex::new(HashSet::new())),
         })
         .invoke_handler(tauri::generate_handler![
@@ -41,8 +43,14 @@ pub fn run() {
             get_models_dir,
             read_basalt_config,
             write_basalt_config,
+            list_model_files,
+            get_logs,
+            clear_logs,
         ])
         .setup(|app| {
+            if let Some(base) = dirs::config_dir() {
+                cleanup_stale_key_files(&base.join("basalt-manager").join("run"), SystemTime::now(), std::process::id());
+            }
             // Create tray menu
             let show_item = MenuItem::with_id(app, "show", "Показать", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
@@ -66,12 +74,18 @@ pub fn run() {
                     "quit" => {
                         // Kill spawned children first so they don't orphan.
                         if let Some(state) = app.try_state::<AppState>() {
-                            if let Some(mut child) = state.basalt.lock().unwrap().child.take() {
-                                let _ = child.start_kill();
-                            }
+                            let key_file = {
+                                let mut b = state.basalt.lock().unwrap();
+                                if let Some(mut child) = b.child.take() {
+                                    let _ = child.start_kill();
+                                }
+                                b.key_file.take()
+                            };
+                            remove_key_file(key_file.as_deref());
                             if let Some(mut child) = state.tunnel.lock().unwrap().child.take() {
                                 let _ = child.start_kill();
                             }
+                            state.secrets.write().unwrap().clear();
                         }
                         app.exit(0);
                     }
@@ -108,14 +122,18 @@ struct BasaltState {
     /// Effective health-check URL from the launch config, kept for the poller
     /// so an unsaved `basalt_url` is not silently ignored.
     url: Option<String>,
+    /// Per-PID api-key file written for the current launch, removed on cleanup.
+    key_file: Option<PathBuf>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct TunnelLaunch {
     host: String,
     port: u64,
     remote: String,
     keepalive: u64,
+    delay_secs: u64,
+    max_attempts: u64,
 }
 
 #[derive(Default)]
@@ -133,15 +151,14 @@ struct TunnelState {
 /// A relaunch that dies sooner than this is a host-down flap, not a recovered
 /// session. Counted as a consecutive failure; 60s is the healthy baseline.
 const TUNNEL_HEALTHY_SESSION: Duration = Duration::from_secs(60);
-const TUNNEL_MAX_ATTEMPTS: u32 = 10;
 
-/// Next attempt number for a session of `session` seconds. A healthy session
-/// resets the budget to 1; anything shorter extends the failure streak. `ssh`
-/// spawns fine against an unreachable host, so a successful spawn alone proves
-/// nothing.
+/// Next consecutive-failure count for a session of `session` duration. A
+/// healthy session (>= 60s) resets the streak to 0; anything shorter (or a
+/// spawn error, session 0) extends it by one. `ssh` spawns fine against an
+/// unreachable host, so a successful spawn alone proves nothing.
 fn tunnel_next_attempt(attempts: u32, session: Duration) -> u32 {
     if session >= TUNNEL_HEALTHY_SESSION {
-        1
+        0
     } else {
         attempts + 1
     }
@@ -163,7 +180,9 @@ fn tunnel_running(state: &mut TunnelState) -> bool {
 struct AppState {
     basalt: Arc<Mutex<BasaltState>>,
     tunnel: Arc<Mutex<TunnelState>>,
-    stderr_buffer: Arc<Mutex<VecDeque<String>>>,
+    logs: Arc<Mutex<LogBuffer>>,
+    /// Shared secret list for log redaction; drain reads it live.
+    secrets: Arc<RwLock<Vec<String>>>,
     /// Canonical paths already backed up once this session (`.bak` per path).
     config_backups: Arc<Mutex<HashSet<PathBuf>>>,
 }
@@ -180,21 +199,116 @@ fn redact_stderr_line(line: &str) -> String {
     re.replace_all(line, "[REDACTED]").into_owned()
 }
 
-/// Spawn a task to drain child stderr to eprintln (redacted) and ring buffer (cap 200).
-fn spawn_stderr_drain(child: &mut Child, app: Option<AppHandle>, buffer: Arc<Mutex<VecDeque<String>>>) {
-    if let Some(stderr) = child.stderr.take() {
-        let reader = BufReader::new(stderr).lines();
+const LOG_CAP: usize = 2000;
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct LogLine {
+    pub seq: u64,
+    pub source: String,
+    pub stream: String,
+    pub text: String,
+}
+
+struct LogBuffer {
+    next_seq: u64,
+    lines: VecDeque<LogLine>,
+}
+
+impl LogBuffer {
+    fn new() -> Self {
+        LogBuffer { next_seq: 1, lines: VecDeque::new() }
+    }
+
+    fn push(&mut self, source: &str, stream: &str, text: String) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.lines.push_back(LogLine {
+            seq,
+            source: source.to_string(),
+            stream: stream.to_string(),
+            text,
+        });
+        while self.lines.len() > LOG_CAP {
+            self.lines.pop_front();
+        }
+    }
+
+    fn since(&self, since_seq: Option<u64>) -> Vec<LogLine> {
+        match since_seq {
+            Some(since) => self.lines.iter().filter(|l| l.seq > since).cloned().collect(),
+            None => self.lines.iter().cloned().collect(),
+        }
+    }
+
+    /// Clear lines without resetting seq, so polling clients keep their cursor.
+    fn clear(&mut self) {
+        self.lines.clear();
+    }
+}
+
+/// Redact secrets from a log line: the built-in regex, `--api-key*` forms,
+/// then literal secrets (>= 6 chars) raw and percent-encoded.
+fn redact_log_line(line: &str, secrets: &[String]) -> String {
+    static FLAG_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let flag_re = FLAG_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?i)(--api-key(?:-file)?)(\s*=\s*|\s+)("[^"]*"|'[^']*'|[^\s"']+)"#).unwrap()
+    });
+    let mut out = flag_re.replace_all(line, "$1$2[REDACTED]").into_owned();
+    out = redact_stderr_line(&out);
+    for secret in secrets {
+        if secret.chars().count() < 6 {
+            continue;
+        }
+        out = out.replace(secret.as_str(), "[REDACTED]");
+        let encoded = urlencoding::encode(secret).into_owned();
+        if encoded != *secret {
+            out = out.replace(&encoded, "[REDACTED]");
+        }
+        let plus = encoded.replace("%20", "+");
+        if plus != encoded {
+            out = out.replace(&plus, "[REDACTED]");
+        }
+        let plus_raw = secret.replace(' ', "+");
+        if plus_raw != *secret && plus_raw.chars().count() >= 6 {
+            out = out.replace(&plus_raw, "[REDACTED]");
+        }
+    }
+    out
+}
+
+async fn drain_stream<R>(reader: R, logs: Arc<Mutex<LogBuffer>>, secrets: Arc<RwLock<Vec<String>>>, source: &'static str, stream: &'static str)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let snapshot = secrets.read().unwrap().clone();
+        let redacted = redact_log_line(&line, &snapshot);
+        if stream == "stderr" {
+            eprintln!("{}", redacted);
+        }
+        logs.lock().unwrap().push(source, stream, redacted);
+    }
+}
+
+/// Drain stdout+stderr of a child into the log ring buffer. Stderr also echoes
+/// to eprintln; stdout only goes to the buffer. Source is "basalt" or "ssh".
+fn spawn_log_drain(
+    child: &mut Child,
+    logs: Arc<Mutex<LogBuffer>>,
+    secrets: Arc<RwLock<Vec<String>>>,
+    source: &'static str,
+) {
+    if let Some(stdout) = child.stdout.take() {
+        let (logs, secrets) = (logs.clone(), secrets.clone());
         tokio::spawn(async move {
-            let mut lines = reader;
-            while let Ok(Some(line)) = lines.next_line().await {
-                let redacted = redact_stderr_line(&line);
-                eprintln!("{}", redacted);
-                let mut buf = buffer.lock().unwrap();
-                buf.push_back(redacted);
-                if buf.len() > 200 {
-                    buf.pop_front();
-                }
-            }
+            drain_stream(stdout, logs, secrets, source, "stdout").await;
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let (logs, secrets) = (logs.clone(), secrets.clone());
+        tokio::spawn(async move {
+            drain_stream(stderr, logs, secrets, source, "stderr").await;
         });
     }
 }
@@ -234,9 +348,11 @@ fn reap_basalt(state: &mut BasaltState) -> Option<std::io::Result<std::process::
 async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_json::Value) -> Result<String, String> {
     // Start and preview share launch_config: the argv/cwd shown is the argv/cwd spawned.
     let launch = launch_config(&config);
+    reject_launch_model_args(&launch)?;
     let exe = launch.exe;
     let config_dir = launch.dir;
     let config_dir = config_dir.as_deref();
+    let env_path = launch.env_path.clone();
 
     // Validate basalt_url before any request (SSRF mitigation)
     let url = config
@@ -263,26 +379,47 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
 
     basalt_start_guard(&basalt)?;
 
+    // Write the API key to a 0600 per-PID file; its value never goes into argv.
+    let key_file = if launch.needs_api_key_file {
+        let path = api_key_run_path().ok_or("Не удалось определить каталог конфигурации")?;
+        let key = launch.api_key.clone().unwrap_or_default();
+        write_api_key_file(&path, &key)?;
+        Some(path)
+    } else {
+        None
+    };
+
+    set_secrets_from_config(&state.secrets, &config);
+
     basalt.manually_stopped = false;
     basalt.url = Some(url.to_string());
 
     let mut cmd = Command::new(&exe);
     cmd.args(&args)
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     if let Some(dir) = config_dir {
         cmd.current_dir(dir);
     }
+    if let Some(path) = &env_path {
+        cmd.env("PATH", path);
+    }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить Basalt ({}): {}", exe, e))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            drop(basalt);
+            remove_key_file(key_file.as_deref());
+            return Err(format!("Не удалось запустить Basalt ({}): {}", exe, e));
+        }
+    };
 
-    // Drain stderr to eprintln + ring buffer
-    spawn_stderr_drain(&mut child, Some(app.clone()), state.stderr_buffer.clone());
+    // Drain stdout+stderr to the log ring buffer.
+    spawn_log_drain(&mut child, state.logs.clone(), state.secrets.clone(), "basalt");
 
     let pid = child.id();
     basalt.child = Some(child);
+    basalt.key_file = key_file;
     basalt.started_at = Some(Instant::now());
     basalt.active = true;
 
@@ -295,7 +432,9 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
     let restart_exe = exe.clone();
     let restart_dir = config_dir.map(String::from);
     let restart_args = args.clone();
-    let restart_buffer = state.stderr_buffer.clone();
+    let restart_logs = state.logs.clone();
+    let restart_secrets = state.secrets.clone();
+    let restart_secret_values = secrets_from_config(&config);
 
     tokio::spawn(async move {
         // Poll the shared child instead of taking it: stop/status/tray must still
@@ -359,17 +498,21 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
                     }
                 }
 
+                *restart_secrets.write().unwrap() = restart_secret_values.clone();
                 let mut restart_cmd = Command::new(&restart_exe);
                 restart_cmd.args(&restart_args)
-                    .stdout(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
                 if let Some(dir) = &restart_dir {
                     restart_cmd.current_dir(dir);
                 }
+                if let Some(path) = &env_path {
+                    restart_cmd.env("PATH", path);
+                }
                 match restart_cmd.spawn()
                 {
                     Ok(mut new_child) => {
-                        spawn_stderr_drain(&mut new_child, Some(app_clone.clone()), restart_buffer.clone());
+                        spawn_log_drain(&mut new_child, restart_logs.clone(), restart_secrets.clone(), "basalt");
                         let mut b = basalt_clone.lock().unwrap();
                         // A child already there means Stop+Start raced our spawn:
                         // kill ours and leave theirs (and its monitor) alone.
@@ -396,7 +539,12 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
 
             if attempts >= 10 {
                 eprintln!("Basalt: max restart attempts reached");
-                basalt_clone.lock().unwrap().active = false;
+                let key_file = {
+                    let mut b = basalt_clone.lock().unwrap();
+                    b.active = false;
+                    b.key_file.take()
+                };
+                remove_key_file(key_file.as_deref());
                 update_tray_icon(&app_clone, "tray-stopped").ok();
                 app_clone.emit("basalt-restart-failed", "Max restart attempts reached").ok();
             }
@@ -408,20 +556,22 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
 
 #[tauri::command]
 async fn stop_basalt(state: State<'_, AppState>) -> Result<String, String> {
-    let (child, was_active) = {
+    let (child, was_active, key_file) = {
         let mut basalt = state.basalt.lock().unwrap();
         // `active` also covers the restart-backoff window, where child is None.
         let was_active = basalt.active || basalt.child.is_some();
         basalt.active = false;
         basalt.manually_stopped = true;
         basalt.started_at = None;
-        (basalt.child.take(), was_active)
+        (basalt.child.take(), was_active, basalt.key_file.take())
     }; // guard dropped before await
 
     if let Some(mut child) = child {
         // Try graceful shutdown first
         let _ = child.kill().await;
     }
+    remove_key_file(key_file.as_deref());
+    state.secrets.write().unwrap().clear();
     if was_active {
         Ok("Basalt остановлен".to_string())
     } else {
@@ -522,6 +672,22 @@ async fn get_basalt_status(app: AppHandle, state: State<'_, AppState>) -> Result
     Ok(basalt_status_line(spawned, health_ok, uptime))
 }
 
+fn parse_tunnel_range(tunnel: Option<&serde_json::Value>, key: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
+    let Some(value) = tunnel.and_then(|t| t.get(key)) else {
+        return Ok(default);
+    };
+    let Some(n) = value.as_u64() else {
+        return Err(format!("Некорректное значение {}: ожидалось целое число от {} до {}", key, min, max));
+    };
+    if n < min || n > max {
+        if min == 1 && n == 0 {
+            return Err(format!("Некорректное значение {}: минимум 1 с", key));
+        }
+        return Err(format!("Некорректное значение {}: {} (должно быть от {} до {})", key, n, min, max));
+    }
+    Ok(n)
+}
+
 fn parse_tunnel_launch(config: &serde_json::Value) -> Result<TunnelLaunch, String> {
     let tunnel = config.get("tunnel");
     let host = tunnel
@@ -529,6 +695,9 @@ fn parse_tunnel_launch(config: &serde_json::Value) -> Result<TunnelLaunch, Strin
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or("Укажите SSH-хост туннеля в настройках")?;
+    if host.starts_with('-') {
+        return Err(format!("Некорректный SSH-хост туннеля: '{}'", host));
+    }
     let port = tunnel
         .and_then(|t| t.get("ssh_port"))
         .and_then(|v| v.as_u64())
@@ -544,25 +713,39 @@ fn parse_tunnel_launch(config: &serde_json::Value) -> Result<TunnelLaunch, Strin
         .and_then(|t| t.get("keepalive_secs"))
         .and_then(|v| v.as_u64())
         .unwrap_or(30);
-    Ok(TunnelLaunch { host: host.to_string(), port, remote: remote.to_string(), keepalive })
+    let delay_secs = parse_tunnel_range(tunnel, "restart_delay_secs", 10, 1, 3600)?;
+    let max_attempts = parse_tunnel_range(tunnel, "restart_max_attempts", 0, 0, 1000)?;
+    Ok(TunnelLaunch { host: host.to_string(), port, remote: remote.to_string(), keepalive, delay_secs, max_attempts })
 }
 
-/// Reverse SSH tunnel, same shape as the user's script:
-/// ssh -N -T -p PORT -o BatchMode=yes ... -R REMOTE_SPEC user@host
+/// Exact ssh argv of tunnel-to-vps.ps1: no `--`, fixed flag order.
+fn ssh_args(launch: &TunnelLaunch) -> Vec<String> {
+    vec![
+        "-N".to_string(),
+        "-T".to_string(),
+        "-p".to_string(),
+        launch.port.to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        format!("ServerAliveInterval={}", launch.keepalive),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
+        "-o".to_string(),
+        "ExitOnForwardFailure=yes".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+        "-R".to_string(),
+        launch.remote.clone(),
+        launch.host.clone(),
+    ]
+}
+
 fn spawn_ssh(launch: &TunnelLaunch) -> std::io::Result<Child> {
     let mut cmd = Command::new("ssh");
-    cmd.args(["-N", "-T", "-p", &launch.port.to_string()])
-        .args([
-            "-o", "BatchMode=yes",
-            "-o", &format!("ServerAliveInterval={}", launch.keepalive),
-            "-o", "ServerAliveCountMax=3",
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-R", &launch.remote,
-            "--",
-        ])
-        .arg(&launch.host)
-        .stdout(std::process::Stdio::null())
+    cmd.args(ssh_args(launch))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     cmd.spawn()
 }
@@ -580,7 +763,7 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
 
     let mut child = spawn_ssh(&launch).map_err(|e| format!("Не удалось запустить ssh: {}", e))?;
 
-    spawn_stderr_drain(&mut child, Some(app.clone()), state.stderr_buffer.clone());
+    spawn_log_drain(&mut child, state.logs.clone(), state.secrets.clone(), "ssh");
 
     let pid = child.id();
     tunnel.child = Some(child);
@@ -590,12 +773,14 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
     drop(tunnel);
 
     // Keepalive supervisor: restart ssh on drop, like the user's PowerShell loop.
-    // Bounded attempts + visible failure event, no silent infinite loop.
+    // Fixed delay + consecutive-short-session limit from TunnelLaunch.
     let tunnel_clone = Arc::clone(&state.tunnel);
     let app_clone = app.clone();
-    let supervisor_buffer = state.stderr_buffer.clone();
+    let supervisor_logs = state.logs.clone();
+    let supervisor_secrets = state.secrets.clone();
+    let launch = launch.clone();
     tokio::spawn(async move {
-        let mut attempts: u32 = 0;
+        let mut failures: u32 = 0;
         // Set on every successful spawn; only a long enough session resets the
         // failure streak (the spawn itself succeeds on an unreachable host).
         let mut spawned_at = Some(Instant::now());
@@ -618,24 +803,29 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
             }
 
             let session = spawned_at.map(|t| t.elapsed()).unwrap_or_default();
-            attempts = tunnel_next_attempt(attempts, session);
+            failures = tunnel_next_attempt(failures, session);
 
-            // Relaunch until success or the attempt budget is spent.
             loop {
-                if attempts > TUNNEL_MAX_ATTEMPTS {
-                    app_clone.emit("tunnel-restart-failed", "Туннель не восстанавливается (10 попыток)").ok();
+                if launch.max_attempts > 0 && failures as u64 >= launch.max_attempts {
+                    app_clone
+                        .emit(
+                            "tunnel-restart-failed",
+                            serde_json::json!({"attempts": failures, "delay_secs": launch.delay_secs}),
+                        )
+                        .ok();
                     let mut guard = tunnel_clone.lock().unwrap();
                     guard.active = false;
                     guard.started_at = None;
                     guard.launch = None;
                     return;
                 }
-                app_clone.emit("tunnel-restarting", "").ok();
+                app_clone
+                    .emit("tunnel-restarting", serde_json::json!({"delay_secs": launch.delay_secs}))
+                    .ok();
 
-                // Backoff capped at 60s; 1s slices so Stop interrupts it.
-                let delay = (10u64 * attempts as u64).min(60);
+                // Fixed delay in 1s slices so Stop interrupts it within a second.
                 let mut stopped = false;
-                for _ in 0..delay {
+                for _ in 0..launch.delay_secs {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     if !tunnel_clone.lock().unwrap().active {
                         stopped = true;
@@ -646,13 +836,9 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
                     return;
                 }
 
-                let launch = match tunnel_clone.lock().unwrap().launch.clone() {
-                    Some(l) => l,
-                    None => return,
-                };
                 match spawn_ssh(&launch) {
                     Ok(mut c) => {
-                        spawn_stderr_drain(&mut c, Some(app_clone.clone()), supervisor_buffer.clone());
+                        spawn_log_drain(&mut c, supervisor_logs.clone(), supervisor_secrets.clone(), "ssh");
                         let mut guard = tunnel_clone.lock().unwrap();
                         if !guard.active {
                             let _ = c.start_kill();
@@ -664,7 +850,7 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
                     }
                     Err(e) => {
                         eprintln!("Tunnel relaunch failed: {}", e);
-                        attempts += 1;
+                        failures = tunnel_next_attempt(failures, Duration::ZERO);
                     }
                 }
             }
@@ -789,7 +975,7 @@ pub struct ModelInfo {
     pub local_file: Option<String>,
 }
 
-/// One family of GGUF variants (e.g. "Qwen/Qwen4-35B-A3B") with all the
+/// One family of Basalt variants (e.g. "Qwen/Qwen4-35B-A3B") with all the
 /// user-uploaded quants grouped under it.
 #[derive(Serialize, Clone)]
 pub struct ModelGroup {
@@ -825,16 +1011,33 @@ fn last_path_segment(raw: &str) -> &str {
     raw.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(raw)
 }
 
+const MODEL_EXT: &str = "basalt";
+
+fn is_model_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|e| e.eq_ignore_ascii_case(MODEL_EXT))
+        .unwrap_or(false)
+}
+
+fn strip_model_ext(s: &str) -> String {
+    let suffix = format!(".{}", MODEL_EXT);
+    if s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(&suffix) {
+        s[..s.len() - suffix.len()].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 /// Shared normalization of both catalog ids and local file names: last segment,
-/// lowercase, `.gguf`/`-GGUF` stripped, shard `-00001-of-00002` stripped.
+/// lowercase, `.basalt`/`-basalt` stripped, shard `-00001-of-00002` stripped.
+/// Exact keys keep the quant suffix.
 fn normalize_model_key(raw: &str) -> String {
     static SHARD: OnceLock<regex::Regex> = OnceLock::new();
     let shard = SHARD.get_or_init(|| regex::Regex::new(r"-\d{5}-of-\d{5}$").unwrap());
-    let mut s = last_path_segment(raw).to_lowercase();
-    if let Some(x) = s.strip_suffix(".gguf") {
-        s = x.to_string();
-    }
-    if let Some(x) = s.strip_suffix("-gguf") {
+    let lower = last_path_segment(raw).to_lowercase();
+    let mut s = strip_model_ext(&lower);
+    if let Some(x) = s.strip_suffix("-basalt") {
         s = x.to_string();
     }
     shard.replace(&s, "").into_owned()
@@ -854,7 +1057,10 @@ fn family_key(id: &str, tags: &[serde_json::Value]) -> String {
     // stay: they distinguish families.
     static QUANT: OnceLock<regex::Regex> = OnceLock::new();
     let quant = QUANT.get_or_init(|| {
-        regex::Regex::new(r"(?i)(?:GGUF|(?:I?Q[0-9][A-Z0-9_]*)|(?:BF16|F16|F32))$").unwrap()
+        regex::Regex::new(
+            r"(?i)(?:UD-(?:IQ|Q)\d+(?:_[A-Z0-9]+)*|NVFP4(?:-DQ\d+(?:_K)?)?|DQ\d+(?:_K)?|Q\d+(?:_[A-Z0-9]+)*|MXFP8|FP8|FP4|BF16|F16|F32)$",
+        )
+        .unwrap()
     });
     loop {
         let trimmed = key.trim_end_matches(['-', '_', '.']).to_string();
@@ -874,7 +1080,7 @@ fn family_key(id: &str, tags: &[serde_json::Value]) -> String {
 }
 
 /// Match a catalog repo against local files: exact (normalized equality) first,
-/// family second. Returns (exact, local name). N-01: exact overrides family.
+/// family second. Returns (exact, local name). Exact overrides family.
 fn local_match(local: &[LocalModelInfo], repo_id: &str, tags: &[serde_json::Value]) -> Option<(bool, String)> {
     let repo_exact = normalize_model_key(repo_id);
     let stem_of = |name: &str| -> String {
@@ -897,8 +1103,6 @@ fn local_match(local: &[LocalModelInfo], repo_id: &str, tags: &[serde_json::Valu
     }
     None
 }
-
-
 
 /// Resolve the models dir and scan it. A failure degrades the catalog instead of failing it.
 fn local_models_for(models_dir: Option<&str>) -> (Option<Vec<LocalModelInfo>>, Option<String>) {
@@ -925,7 +1129,7 @@ fn build_catalog(entries: Vec<(ModelInfo, Vec<serde_json::Value>)>, local: Optio
             if let Some((exact, file)) = local_match(local, &info.id, &tags) {
                 info.downloaded = true;
                 info.exact_match = exact;
-                info.local_file = Some(format!("{}.gguf", file));
+                info.local_file = Some(format!("{}.{}", file, MODEL_EXT));
             }
         }
         let key = family_key(&info.id, &tags);
@@ -954,13 +1158,104 @@ fn build_catalog(entries: Vec<(ModelInfo, Vec<serde_json::Value>)>, local: Optio
     out
 }
 
-/// Browse popular GGUF text models, grouped by base model family.
+fn catalog_url(limit: u32) -> String {
+    format!(
+        "https://huggingface.co/api/models?filter={}&sort=downloads&direction=-1&limit={}",
+        MODEL_EXT, limit
+    )
+}
+
+fn search_url(query: &str, limit: u32) -> String {
+    format!(
+        "https://huggingface.co/api/models?search={}&filter={}&sort=downloads&direction=-1&limit={}",
+        urlencoding::encode(query),
+        MODEL_EXT,
+        limit
+    )
+}
+
+fn has_basalt_tag(m: &serde_json::Value) -> bool {
+    m.get("tags")
+        .and_then(|t| t.as_array())
+        .map(|tags| tags.iter().any(|t| t.as_str() == Some(MODEL_EXT)))
+        .unwrap_or(false)
+}
+
+fn parse_hf_models_response(status: u16, body: &str) -> Result<Vec<serde_json::Value>, String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("HuggingFace API returned {}", status));
+    }
+    let models: Vec<serde_json::Value> =
+        serde_json::from_str(body).map_err(|e| format!("Failed to parse response: {}", e))?;
+    Ok(models.into_iter().filter(has_basalt_tag).collect())
+}
+
+fn encode_model_id(model_id: &str) -> String {
+    model_id
+        .split('/')
+        .map(|seg| urlencoding::encode(seg).into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn validate_model_id(model_id: &str) -> Result<(), String> {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$").unwrap()
+    });
+    if !re.is_match(model_id) || model_id.contains("..") {
+        return Err(format!("Недопустимый идентификатор модели: '{}'", model_id));
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ModelFile {
+    pub rfilename: String,
+    pub size_bytes: u64,
+}
+
+fn basalt_files_from_siblings(siblings: &serde_json::Value) -> Vec<ModelFile> {
+    let mut files: Vec<ModelFile> = vec![];
+    let Some(items) = siblings.as_array() else {
+        return files;
+    };
+    for f in items {
+        let Some(path) = f.get("rfilename").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let lower = path.to_ascii_lowercase();
+        if !lower.ends_with(&format!(".{}", MODEL_EXT)) {
+            continue;
+        }
+        let size_bytes = f.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        files.push(ModelFile { rfilename: path.to_string(), size_bytes });
+    }
+    files.sort_by(|a, b| {
+        let a_zero = a.size_bytes == 0;
+        let b_zero = b.size_bytes == 0;
+        a_zero
+            .cmp(&b_zero)
+            .then_with(|| if !a_zero { b.size_bytes.cmp(&a.size_bytes) } else { std::cmp::Ordering::Equal })
+            .then_with(|| a.rfilename.cmp(&b.rfilename))
+    });
+    files
+}
+
+fn parse_model_files_response(status: u16, body: &str) -> Result<Vec<ModelFile>, String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("HuggingFace API returned {}", status));
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Failed to parse response: {}", e))?;
+    let siblings = value.get("siblings").cloned().unwrap_or_else(|| serde_json::json!([]));
+    Ok(basalt_files_from_siblings(&siblings))
+}
+
+/// Browse popular Basalt text models, grouped by base model family.
 #[tauri::command]
 async fn browse_models(limit: Option<u32>, models_dir: Option<String>) -> Result<CatalogResponse, String> {
-    let url = format!(
-        "https://huggingface.co/api/models?pipeline_tag=text-generation&sort=downloads&direction=-1&limit={}",
-        limit.unwrap_or(100)
-    );
+    let url = catalog_url(limit.unwrap_or(100));
 
     let client = reqwest::Client::new();
     let response = client
@@ -970,14 +1265,12 @@ async fn browse_models(limit: Option<u32>, models_dir: Option<String>) -> Result
         .await
         .map_err(|e| format!("HuggingFace API error: {}", e))?;
 
-    if !response.status().is_success() {
-        return Err(format!("HuggingFace API returned {}", response.status()));
-    }
-
-    let models: Vec<serde_json::Value> = response
-        .json()
+    let status = response.status().as_u16();
+    let body = response
+        .text()
         .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
+        .map_err(|e| format!("HuggingFace API error: {}", e))?;
+    let models = parse_hf_models_response(status, &body)?;
 
     let mut entries: Vec<(ModelInfo, Vec<serde_json::Value>)> = vec![];
     for m in models {
@@ -986,10 +1279,6 @@ async fn browse_models(limit: Option<u32>, models_dir: Option<String>) -> Result
             .and_then(|t| t.as_array())
             .cloned()
             .unwrap_or_default();
-        let is_gguf = tags.iter().any(|t| t.as_str() == Some("gguf"));
-        if !is_gguf {
-            continue;
-        }
         let id = match m.get("id").and_then(|v| v.as_str()) {
             Some(id) => id.to_string(),
             None => continue,
@@ -1017,11 +1306,8 @@ async fn browse_models(limit: Option<u32>, models_dir: Option<String>) -> Result
 
 #[tauri::command]
 async fn search_models(query: String, limit: Option<u32>) -> Result<Vec<ModelInfo>, String> {
-    let url = format!(
-        "https://huggingface.co/api/models?search={}&pipeline_tag=text-generation&sort=downloads&direction=-1&limit={}",
-        urlencoding::encode(&query),
-        limit.unwrap_or(20) * 3
-    );
+    let limit = limit.unwrap_or(20);
+    let url = search_url(&query, limit * 3);
 
     let client = reqwest::Client::new();
     let response = client
@@ -1031,24 +1317,15 @@ async fn search_models(query: String, limit: Option<u32>) -> Result<Vec<ModelInf
         .await
         .map_err(|e| format!("HuggingFace API error: {}", e))?;
 
-    if !response.status().is_success() {
-        return Err(format!("HuggingFace API returned {}", response.status()));
-    }
-
-    let models: Vec<serde_json::Value> = response
-        .json()
+    let status = response.status().as_u16();
+    let body = response
+        .text()
         .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
+        .map_err(|e| format!("HuggingFace API error: {}", e))?;
+    let models = parse_hf_models_response(status, &body)?;
 
-    // Basalt runs llama.cpp, so only GGUF repos are usable.
     let result: Vec<ModelInfo> = models
         .into_iter()
-        .filter(|m| {
-            m.get("tags")
-                .and_then(|t| t.as_array())
-                .map(|tags| tags.iter().any(|t| t.as_str() == Some("gguf")))
-                .unwrap_or(false)
-        })
         .filter_map(|m| {
             let id = m.get("id")?.as_str()?.to_string();
             let downloads = m.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1067,7 +1344,7 @@ async fn search_models(query: String, limit: Option<u32>) -> Result<Vec<ModelInf
                 local_file: None,
             })
         })
-        .take(limit.unwrap_or(20) as usize)
+        .take(limit as usize)
         .collect();
 
     Ok(result)
@@ -1106,21 +1383,109 @@ fn ensure_download_target(file_path: &Path, overwrite: bool) -> Result<(), Strin
     Ok(())
 }
 
+/// Finalize `.part` -> dest. If dest exists it is swapped through `old`:
+/// first rename failure leaves dest untouched; second failure restores `old`.
+/// `.part` is always removed on failure.
+fn finalize_download_with<F>(part: &Path, dest: &Path, old: &Path, mut rename_fn: F) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    if dest.exists() && !dest.is_file() {
+        let _ = std::fs::remove_file(part);
+        return Err(format!("Не удалось записать {}: путь занят", dest.display()));
+    }
+    if dest.is_dir() {
+        let _ = std::fs::remove_file(part);
+        return Err(format!("Не удалось записать {}: это каталог", dest.display()));
+    }
+    if dest.exists() {
+        if let Err(e) = rename_fn(dest, old) {
+            let _ = std::fs::remove_file(part);
+            return Err(format!("Не удалось заменить {}: {}", dest.display(), e));
+        }
+        if let Err(e) = rename_fn(part, dest) {
+            let _ = rename_fn(old, dest);
+            let _ = std::fs::remove_file(part);
+            return Err(format!(
+                "Не удалось записать {}; старый файл сохранён в {}: {}",
+                dest.display(),
+                old.display(),
+                e
+            ));
+        }
+        let _ = std::fs::remove_file(old);
+    } else if let Err(e) = rename_fn(part, dest) {
+        let _ = std::fs::remove_file(part);
+        return Err(format!("Не удалось записать {}: {}", dest.display(), e));
+    }
+    Ok(())
+}
+
 /// Move `.part` into place; on any failure the `.part` is removed and the old file kept.
 fn finalize_download(part_path: &Path, file_path: &Path) -> Result<(), String> {
-    let result = (|| -> Result<(), String> {
-        #[cfg(windows)]
-        if file_path.exists() {
-            std::fs::remove_file(file_path)
-                .map_err(|e| format!("Не удалось заменить {}: {}", file_path.display(), e))?;
+    let name = file_path.file_name().and_then(|n| n.to_str()).unwrap_or("model");
+    let old = file_path.with_file_name(format!("{}.old.{}", name, unix_nanos()));
+    finalize_download_with(part_path, file_path, &old, |from, to| std::fs::rename(from, to))
+}
+
+fn split_old_suffix(name: &str) -> Option<(&str, &str)> {
+    let idx = name.rfind(".old.")?;
+    Some((&name[..idx], &name[idx + ".old.".len()..]))
+}
+
+/// Recover leftover `<base>.old.<digits>` files: if dest is absent restore the
+/// newest old; if dest exists remove the old files. Best effort.
+fn recover_old_in(dir: &Path, depth_left: u32) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut by_dest: std::collections::HashMap<String, Vec<PathBuf>> = std::collections::HashMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else { continue };
+        if file_type.is_dir() {
+            if depth_left > 1 {
+                recover_old_in(&path, depth_left - 1);
+            }
+            continue;
         }
-        std::fs::rename(part_path, file_path)
-            .map_err(|e| format!("Failed to finalize file {}: {}", file_path.display(), e))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(part_path);
+        let fname = entry.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        let Some((base, digits)) = split_old_suffix(fname) else { continue };
+        if base.is_empty() || digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        by_dest.entry(base.to_string()).or_default().push(path);
     }
-    result
+    for (base, mut olds) in by_dest {
+        let dest = dir.join(&base);
+        if dest.exists() {
+            for old in olds {
+                let _ = std::fs::remove_file(&old);
+            }
+            continue;
+        }
+        olds.sort_by(|a, b| {
+            let num = |p: &Path| -> u128 {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(split_old_suffix)
+                    .and_then(|(_, d)| d.parse::<u128>().ok())
+                    .unwrap_or(0)
+            };
+            num(a).cmp(&num(b)).then_with(|| a.as_os_str().cmp(b.as_os_str()))
+        });
+        let newest = olds.pop();
+        if let Some(newest) = newest {
+            if std::fs::rename(&newest, &dest).is_ok() {
+                for old in olds {
+                    let _ = std::fs::remove_file(&old);
+                }
+            }
+        }
+    }
+}
+
+fn recover_old_downloads(models_dir: &Path) {
+    recover_old_in(models_dir, 4);
 }
 
 /// `?blobs=true` is required or `siblings[].size` is absent (measured), and the
@@ -1129,25 +1494,65 @@ fn model_files_url(model_id: &str) -> String {
     format!("https://huggingface.co/api/models/{}?blobs=true", model_id)
 }
 
-/// Largest GGUF sibling by `size` (skip entries without size, e.g. `.part`).
-fn pick_largest_gguf(siblings: &[serde_json::Value]) -> Option<(String, u64)> {
-    let mut best: Option<(String, u64)> = None;
-    for f in siblings {
-        let (Some(path), Some(size)) = (
-            f.get("rfilename").and_then(|v| v.as_str()),
-            f.get("size").and_then(|v| v.as_u64()),
-        ) else {
-            continue;
-        };
-        if !path.to_lowercase().ends_with(".gguf") {
-            continue;
+/// Relative POSIX path, segments `[A-Za-z0-9._()+ -]+`, no `.`/`..`/empty,
+/// no backslash, no leading `/` or drive letter, no controls, <=512, `.basalt` ci.
+fn validate_rfilename_syntax(rfilename: &str) -> Result<(), String> {
+    if rfilename.is_empty() || rfilename.len() > 512 {
+        return Err(format!("Недопустимое имя файла: '{}'", rfilename));
+    }
+    if rfilename.chars().any(|c| c.is_control()) {
+        return Err(format!("Недопустимое имя файла: '{}'", rfilename));
+    }
+    if rfilename.contains('\\') || rfilename.starts_with('/') {
+        return Err(format!("Недопустимое имя файла: '{}'", rfilename));
+    }
+    let bytes = rfilename.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!("Недопустимое имя файла: '{}'", rfilename));
+    }
+    if !rfilename.to_ascii_lowercase().ends_with(&format!(".{}", MODEL_EXT)) {
+        return Err(format!("Файл не .{}: '{}'", MODEL_EXT, rfilename));
+    }
+    for seg in rfilename.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("Недопустимое имя файла: '{}'", rfilename));
         }
-        match &best {
-            Some((_, cur)) if *cur >= size => {}
-            _ => best = Some((path.to_string(), size)),
+        if !seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '(' | ')' | '+' | ' ' | '-'))
+        {
+            return Err(format!("Недопустимое имя файла: '{}'", rfilename));
         }
     }
-    best
+    Ok(())
+}
+
+/// Exact match against the sibling list fetched from HF (including subfolders).
+fn validate_rfilename(rfilename: &str, siblings: &[ModelFile]) -> Result<(), String> {
+    if siblings.iter().any(|s| s.rfilename == rfilename) {
+        Ok(())
+    } else {
+        Err(format!("Файл '{}' не найден в репозитории", rfilename))
+    }
+}
+
+#[tauri::command]
+async fn list_model_files(model_id: String) -> Result<Vec<ModelFile>, String> {
+    validate_model_id(&model_id)?;
+    let url = model_files_url(&encode_model_id(&model_id));
+    let client = reqwest::Client::new();
+    let response = client
+        .get(&url)
+        .header("User-Agent", "basalt-manager")
+        .send()
+        .await
+        .map_err(|e| format!("HuggingFace API error: {}", e))?;
+    let status = response.status().as_u16();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| format!("HuggingFace API error: {}", e))?;
+    parse_model_files_response(status, &body)
 }
 
 /// Keeps `rfilename` subdirectories while escaping spaces and other unsafe chars.
@@ -1159,17 +1564,18 @@ fn encode_rfilename(path: &str) -> String {
 }
 
 #[tauri::command]
-async fn download_model(app: AppHandle, model_id: String, models_dir: Option<String>, overwrite: bool) -> Result<String, String> {
+async fn download_model(app: AppHandle, model_id: String, rfilename: String, models_dir: Option<String>, overwrite: bool) -> Result<String, String> {
+    // Validation before network: id + rfilename syntax.
+    validate_model_id(&model_id)?;
+    validate_rfilename_syntax(&rfilename)?;
+
     let models_dir = resolve_models_dir(models_dir.as_deref())?;
 
     std::fs::create_dir_all(&models_dir)
         .map_err(|e| format!("Failed to create models dir: {}", e))?;
+    recover_old_downloads(&models_dir);
 
-    let base_name = format!("{}.gguf", model_id.replace('/', "_"));
-
-    // List actual GGUF files in the repo and pick the largest quant,
-    // instead of guessing <repo-name>.gguf which 404s on multi-quant repos.
-    let files_url = model_files_url(&model_id);
+    let files_url = model_files_url(&encode_model_id(&model_id));
     let client = reqwest::Client::new();
     let repo = client
         .get(&files_url)
@@ -1177,29 +1583,24 @@ async fn download_model(app: AppHandle, model_id: String, models_dir: Option<Str
         .send()
         .await
         .map_err(|e| format!("Download failed: {}", e))?;
+    let status = repo.status().as_u16();
+    let body = repo
+        .text()
+        .await
+        .map_err(|e| format!("Download failed: {}", e))?;
+    let siblings = parse_model_files_response(status, &body)?;
+    // Exact match against siblings before starting the download.
+    validate_rfilename(&rfilename, &siblings)?;
 
-    let mut gguf_file: Option<(String, u64)> = None;
-    if repo.status().is_success() {
-        if let Ok(info) = repo.json::<serde_json::Value>().await {
-            if let Some(files) = info.get("siblings").and_then(|s| s.as_array()) {
-                gguf_file = pick_largest_gguf(files);
-            }
-        }
-    }
-
-    let file_name = match gguf_file {
-        Some((ref path, _)) => path.replace('/', "_"),
-        None => base_name, // fallback: repo-name guess
-    };
-    let download_url_path = gguf_file.as_ref().map(|(p, _)| p.as_str()).unwrap_or(file_name.as_str()).to_string();
+    let file_name = rfilename.rsplit('/').next().unwrap_or(&rfilename).to_string();
     let file_path = models_dir.join(&file_name);
     ensure_download_target(&file_path, overwrite)?;
     let part_path = models_dir.join(format!("{}.part", file_name));
 
     let download_url = format!(
         "https://huggingface.co/{}/resolve/main/{}",
-        model_id,
-        encode_rfilename(&download_url_path)
+        encode_model_id(&model_id),
+        encode_rfilename(&rfilename)
     );
 
     let response = client
@@ -1215,8 +1616,8 @@ async fn download_model(app: AppHandle, model_id: String, models_dir: Option<Str
 
     let total = response.content_length().unwrap_or(0);
     let mut downloaded = 0u64;
-    // Download to .part first; rename only on success so a broken stream
-    // never leaves a half-file that list_local_models would show as a model.
+    // No resume: download from zero into .part; rename only on success so a
+    // broken stream never leaves a half-file that list_local_models would show.
     let mut file = std::fs::File::create(&part_path)
         .map_err(|e| format!("Failed to create file: {}", e))?;
 
@@ -1288,11 +1689,12 @@ fn resolve_models_dir(configured: Option<&str>) -> Result<PathBuf, String> {
 }
 
 /// Recursive scan (depth <= 4). Symlinked directories are not followed (no cycles),
-/// extension is case-insensitive, `name` is the relative path without `.gguf`.
+/// extension is case-insensitive, `name` is the relative path without `.basalt`.
 fn scan_models_in(dir: &Path) -> Result<Vec<LocalModelInfo>, String> {
     if !dir.exists() {
         return Ok(vec![]);
     }
+    recover_old_downloads(dir);
     let mut out = vec![];
     walk_models(dir, dir, 4, &mut out).map_err(|e| format!("Failed to read models dir {}: {}", dir.display(), e))?;
     // N-04: identical stems in different subfolders both stay; order is deterministic.
@@ -1315,12 +1717,7 @@ fn walk_models(root: &Path, dir: &Path, depth_left: u32, out: &mut Vec<LocalMode
         if file_type.is_symlink() && path.is_dir() {
             continue;
         }
-        let is_gguf = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|e| e.eq_ignore_ascii_case("gguf"))
-            .unwrap_or(false);
-        if !is_gguf {
+        if !is_model_ext(&path) {
             continue;
         }
         let rel = path.strip_prefix(root).unwrap_or(path.as_path()).with_extension("");
@@ -1362,6 +1759,183 @@ fn get_selected_model() -> Result<Option<String>, String> {
     let config = load_config();
     Ok(config.get("selected_model").and_then(|v| v.as_str()).map(|s| s.to_string()))
 }
+
+// ==================== Logs commands ====================
+
+#[tauri::command]
+fn get_logs(since_seq: Option<u64>, state: State<'_, AppState>) -> Result<Vec<LogLine>, String> {
+    Ok(state.logs.lock().unwrap().since(since_seq))
+}
+
+#[tauri::command]
+fn clear_logs(state: State<'_, AppState>) {
+    state.logs.lock().unwrap().clear();
+}
+
+// ==================== api-key file & PATH helpers ====================
+
+fn api_key_file_name(pid: u32) -> String {
+    format!("api-key.{}", pid)
+}
+
+fn run_api_key_path_in(base: &Path, pid: u32) -> PathBuf {
+    base.join("basalt-manager").join("run").join(api_key_file_name(pid))
+}
+
+fn api_key_run_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|base| run_api_key_path_in(&base, std::process::id()))
+}
+
+fn remove_key_file(path: Option<&Path>) {
+    if let Some(p) = path {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn ensure_private_dir(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Atomic write via tmp 0600 + sync + rename + set_permissions 0600; run and
+/// config directories 0700 on Unix (best effort).
+fn write_api_key_file(path: &Path, key: &str) -> Result<(), String> {
+    let run_dir = path
+        .parent()
+        .ok_or_else(|| format!("Неверный путь файла ключа: {}", path.display()))?;
+    if let Some(config_dir) = run_dir.parent() {
+        ensure_private_dir(config_dir);
+    }
+    ensure_private_dir(run_dir);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Неверный путь файла ключа: {}", path.display()))?;
+    let tmp = run_dir.join(format!("{}.tmp.{}", file_name, unix_nanos()));
+    let data = format!("{}\n", key);
+    let write_result = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("Не удалось создать {}: {}", tmp.display(), e))?;
+        std::io::Write::write_all(&mut f, data.as_bytes())
+            .map_err(|e| format!("Не удалось записать {}: {}", tmp.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("Не удалось сбросить {}: {}", tmp.display(), e))?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Не удалось записать {}: {}", path.display(), e));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Не удалось выставить права {}: {}", path.display(), e))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_pid_alive(pid: u32) -> bool {
+    pid != 0 && Path::new(&format!("/proc/{}", pid)).exists()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(true)
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {}", pid), "/NH"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+        .unwrap_or(true)
+}
+
+/// Remove `api-key.<pid>` only when mtime is older than 24h, pid is not the
+/// current one, and the pid is not alive.
+fn cleanup_stale_key_files(run_dir: &Path, now: SystemTime, current_pid: u32) {
+    let Ok(entries) = std::fs::read_dir(run_dir) else { return };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        let Some(pid_str) = fname.strip_prefix("api-key.") else { continue };
+        if pid_str.is_empty() || !pid_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<u32>() else { continue };
+        if pid == current_pid {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        let Ok(age) = now.duration_since(modified) else { continue };
+        if age <= Duration::from_secs(24 * 3600) {
+            continue;
+        }
+        if is_pid_alive(pid) {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
+fn path_list_separator() -> char {
+    if cfg!(windows) { ';' } else { ':' }
+}
+
+/// Prepend configured PATH entries (split by `sep`, trimmed, empty dropped) to
+/// the inherited PATH (split by the real OS via split_paths), joined with `sep`.
+fn merge_env_path(existing: &OsStr, configured: &str, sep: char) -> Option<OsString> {
+    if configured.trim().is_empty() {
+        return None;
+    }
+    let mut all: Vec<String> = configured
+        .split(sep)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if all.is_empty() {
+        return None;
+    }
+    for p in std::env::split_paths(existing) {
+        let s = p.to_string_lossy();
+        if !s.is_empty() {
+            all.push(s.into_owned());
+        }
+    }
+    Some(OsString::from(all.join(&sep.to_string())))
+}
+
 
 // ==================== Settings (app config) ====================
 
@@ -1434,7 +2008,141 @@ struct LaunchConfig {
     exe: String,
     dir: Option<String>,
     args: Vec<String>,
+    env_path: Option<OsString>,
     used_fallback: bool,
+    needs_api_key_file: bool,
+    api_key: Option<String>,
+    effective_config: Option<String>,
+    ignored_manual_flags: Vec<String>,
+}
+
+fn config_field(config: &serde_json::Value, key: &str) -> Option<String> {
+    config
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extra_tokens(config: &serde_json::Value) -> Vec<String> {
+    config
+        .get("basalt_extra_args")
+        .and_then(|v| v.as_str())
+        .map(|s| parse_extra_args(s).args)
+        .unwrap_or_default()
+}
+
+fn manual_config_value(tokens: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "--config" {
+            if let Some(next) = tokens.get(i + 1) {
+                if !next.starts_with('-') && !next.is_empty() {
+                    return Some(next.clone());
+                }
+            }
+        } else if let Some(v) = tok.strip_prefix("--config=") {
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn manual_api_key_value(tokens: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "--api-key" {
+            if let Some(next) = tokens.get(i + 1) {
+                if !next.starts_with('-') && !next.is_empty() {
+                    return Some(next.clone());
+                }
+            }
+        } else if let Some(v) = tok.strip_prefix("--api-key=") {
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn default_config_path(config: &serde_json::Value) -> Option<PathBuf> {
+    let dir = config_field(config, "basalt_config_dir")?;
+    let p = PathBuf::from(dir).join("basalt_config.json");
+    if p.exists() { Some(p) } else { None }
+}
+
+/// Effective config: explicit field, else manual `--config` from extra args
+/// (no default substitution), else existing `<basalt_config_dir>/basalt_config.json`.
+fn effective_config_file(config: &serde_json::Value) -> Option<PathBuf> {
+    if let Some(explicit) = config_field(config, "basalt_config_file") {
+        return Some(PathBuf::from(explicit));
+    }
+    let tokens = extra_tokens(config);
+    if let Some(manual) = manual_config_value(&tokens) {
+        return Some(PathBuf::from(manual));
+    }
+    default_config_path(config)
+}
+
+fn mask_api_key_args(args: &[String]) -> (Vec<String>, bool) {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redacted = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--api-key" {
+            out.push(a.clone());
+            if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                out.push("[REDACTED]".to_string());
+                redacted = true;
+                i += 2;
+                continue;
+            }
+        } else if a.starts_with("--api-key=") {
+            out.push("--api-key=[REDACTED]".to_string());
+            redacted = true;
+        } else {
+            out.push(a.clone());
+        }
+        i += 1;
+    }
+    (out, redacted)
+}
+
+/// `[REDACTED]` in the built display for manual `--api-key` forms.
+fn display_args(args: &[String]) -> Vec<String> {
+    mask_api_key_args(args).0
+}
+
+/// Keys from settings for log redaction: nonempty basalt_api_key plus any
+/// manual `--api-key` value in extra args (both if both are present).
+fn secrets_from_config(config: &serde_json::Value) -> Vec<String> {
+    let mut out = vec![];
+    if let Some(field) = config
+        .get("basalt_api_key")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.push(field.to_string());
+    }
+    if let Some(manual) = manual_api_key_value(&extra_tokens(config)) {
+        if !out.contains(&manual) {
+            out.push(manual);
+        }
+    }
+    out
+}
+
+fn set_secrets_from_config(secrets: &RwLock<Vec<String>>, config: &serde_json::Value) {
+    *secrets.write().unwrap() = secrets_from_config(config);
 }
 
 /// The one source of truth for preview AND spawn.
@@ -1445,12 +2153,115 @@ fn launch_config(config: &serde_json::Value) -> LaunchConfig {
         .and_then(|v| v.as_str())
         .map(parse_extra_args)
         .unwrap_or(ParsedArgs { args: vec![], used_fallback: false });
+    let tokens = parsed.args.clone();
+
+    let explicit = config_field(config, "basalt_config_file");
+    let manual_config = manual_config_value(&tokens);
+    let default_config = default_config_path(config);
+    let effective = effective_config_file(config).map(|p| p.to_string_lossy().into_owned());
+    let field_key = config
+        .get("basalt_api_key")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let want_key = field_key.is_some();
+    let structural_serve = effective.is_some() || want_key;
+
+    // Strip manual flags by tokens AFTER parse_extra_args (quotes already removed).
+    let mut extra: Vec<String> = vec![];
+    let mut ignored_manual_flags: Vec<String> = vec![];
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        let has_value_next = tokens.get(i + 1).map(|n| !n.starts_with('-')).unwrap_or(false);
+        if explicit.is_some() && tok == "--config" {
+            ignored_manual_flags.push("--config".to_string());
+            i += if has_value_next { 2 } else { 1 };
+            continue;
+        }
+        if explicit.is_some() && tok.starts_with("--config=") {
+            ignored_manual_flags.push("--config".to_string());
+            i += 1;
+            continue;
+        }
+        if want_key && (tok == "--api-key" || tok == "--api-key-file") {
+            ignored_manual_flags.push(tok.clone());
+            i += if has_value_next { 2 } else { 1 };
+            continue;
+        }
+        if want_key && (tok.starts_with("--api-key=") || tok.starts_with("--api-key-file=")) {
+            ignored_manual_flags.push(if tok.starts_with("--api-key-file=") {
+                "--api-key-file".to_string()
+            } else {
+                "--api-key".to_string()
+            });
+            i += 1;
+            continue;
+        }
+        extra.push(tok.clone());
+        i += 1;
+    }
+    // Leading `serve` is stripped ONLY when structural serve is added; legacy keeps it.
+    if structural_serve && extra.first().map(|s| s.as_str()) == Some("serve") {
+        extra.remove(0);
+    }
+
+    let mut args: Vec<String> = vec![];
+    if structural_serve {
+        args.push("serve".to_string());
+    }
+    if let Some(e) = &explicit {
+        args.push("--config".to_string());
+        args.push(e.clone());
+    } else if manual_config.is_none() {
+        if let Some(p) = &default_config {
+            args.push("--config".to_string());
+            args.push(p.to_string_lossy().into_owned());
+        }
+    }
+    if want_key {
+        if let Some(p) = api_key_run_path() {
+            args.push("--api-key-file".to_string());
+            args.push(p.to_string_lossy().into_owned());
+        }
+    }
+    args.extend(extra);
+
+    let env_cfg = config
+        .get("basalt_env_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let env_path = merge_env_path(&existing_path, env_cfg, path_list_separator());
+
+    let api_key = field_key.or_else(|| manual_api_key_value(&tokens));
+
     LaunchConfig {
         exe,
         dir,
-        args: parsed.args,
+        args,
+        env_path,
         used_fallback: parsed.used_fallback,
+        needs_api_key_file: want_key,
+        api_key,
+        effective_config: effective,
+        ignored_manual_flags,
     }
+}
+
+fn reject_launch_model_args(lc: &LaunchConfig) -> Result<(), String> {
+    if lc.effective_config.is_none() {
+        return Ok(());
+    }
+    for a in &lc.args {
+        if a == "--model" || a.starts_with("--model=") || a == "--alias" || a.starts_with("--alias=") {
+            return Err(format!(
+                "При использовании конфига Basalt ключи --model и --alias запрещены (найдено: {})",
+                a
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Clone)]
@@ -1460,6 +2271,9 @@ pub struct LaunchPreview {
     pub args: Vec<String>,
     pub display: String,
     pub used_fallback: bool,
+    pub redacted: bool,
+    pub effective_config: Option<String>,
+    pub ignored_manual_flags: Vec<String>,
 }
 
 fn quote_segment(s: &str) -> String {
@@ -1479,10 +2293,11 @@ fn quote_always(s: &str) -> String {
 
 fn render_display(lc: &LaunchConfig) -> String {
     let exe = quote_always(&lc.exe);
-    let cmd = if lc.args.is_empty() {
+    let args = display_args(&lc.args);
+    let cmd = if args.is_empty() {
         exe
     } else {
-        format!("{} {}", exe, lc.args.iter().map(|a| quote_segment(a)).collect::<Vec<_>>().join(" "))
+        format!("{} {}", exe, args.iter().map(|a| quote_segment(a)).collect::<Vec<_>>().join(" "))
     };
     match lc.dir.as_deref().filter(|d| !d.is_empty()) {
         Some(dir) => format!("cd {} && {}", quote_always(dir), cmd),
@@ -1493,13 +2308,18 @@ fn render_display(lc: &LaunchConfig) -> String {
 #[tauri::command]
 fn preview_basalt_launch(config: serde_json::Value) -> Result<LaunchPreview, String> {
     let lc = launch_config(&config);
+    reject_launch_model_args(&lc)?;
+    let (masked_args, redacted) = mask_api_key_args(&lc.args);
     let display = render_display(&lc);
     Ok(LaunchPreview {
         exe: lc.exe,
         dir: lc.dir,
-        args: lc.args,
+        args: masked_args,
         display,
         used_fallback: lc.used_fallback,
+        redacted,
+        effective_config: lc.effective_config,
+        ignored_manual_flags: lc.ignored_manual_flags,
     })
 }
 
@@ -1515,23 +2335,66 @@ fn load_config() -> serde_json::Value {
     }
 }
 
-fn save_config(config: &serde_json::Value) -> Result<(), String> {
-    let path = config_path()?;
-    std::fs::create_dir_all(path.parent().unwrap())
-        .map_err(|e| format!("Failed to create config dir: {}", e))?;
+fn save_config_in(path: &Path, config: &serde_json::Value) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Неверный путь конфига: {}", path.display()))?;
+    ensure_private_dir(parent);
     // If existing file is unparseable, back it up before overwriting.
     if path.exists() {
-        if let Ok(existing) = std::fs::read_to_string(&path) {
+        if let Ok(existing) = std::fs::read_to_string(path) {
             if serde_json::from_str::<serde_json::Value>(&existing).is_err() {
                 let bak = path.with_extension("json.bak");
-                let _ = std::fs::copy(&path, &bak);
+                let _ = std::fs::copy(path, &bak);
                 eprintln!("save_config: backed up corrupted {} to {}", path.display(), bak.display());
             }
         }
     }
-    std::fs::write(&path, serde_json::to_string_pretty(config).unwrap())
-        .map_err(|e| format!("Failed to write config: {}", e))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Неверный путь конфига: {}", path.display()))?;
+    let tmp = parent.join(format!("{}.tmp.{}", name, std::process::id()));
+    let json = serde_json::to_string_pretty(config).unwrap();
+    let write_result = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("Не удалось создать {}: {}", tmp.display(), e))?;
+        std::io::Write::write_all(&mut f, json.as_bytes())
+            .map_err(|e| format!("Failed to write config: {}", e))?;
+        f.sync_all()
+            .map_err(|e| format!("Не удалось сбросить {}: {}", tmp.display(), e))?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if cfg!(windows) {
+        two_phase_rename(&tmp, path)?;
+    } else if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Не удалось записать {}: {}", path.display(), e));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Не удалось выставить права {}: {}", path.display(), e))?;
+    }
     Ok(())
+}
+
+fn save_config(config: &serde_json::Value) -> Result<(), String> {
+    let path = config_path()?;
+    save_config_in(&path, config)
 }
 
 // ==================== Basalt config file (basalt_config.json) ====================
@@ -1625,11 +2488,39 @@ fn check_types(path: &str, original: &serde_json::Value, new: &serde_json::Value
             Ok(())
         }
         (serde_json::Value::Array(a), serde_json::Value::Array(b)) => {
-            if a.len() != b.len() {
-                return Err(format!("Изменилось число элементов {}", if path.is_empty() { "<root>" } else { path }));
+            let shown = if path.is_empty() { "<root>" } else { path };
+            if b.len() < a.len() {
+                return Err(format!("Изменилось число элементов {}", shown));
             }
             for (i, (av, bv)) in a.iter().zip(b.iter()).enumerate() {
                 check_types(&format!("{}[{}]", path, i), av, bv)?;
+            }
+            for (i, nv) in b.iter().enumerate().skip(a.len()) {
+                if path == "models" {
+                    let ok = matches!(nv, serde_json::Value::Object(m)
+                        if m.get("model").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false));
+                    if !ok {
+                        return Err(format!("Неверный элемент {}[{}]: нужен объект с непустым полем model", shown, i));
+                    }
+                } else {
+                    let is_scalar = matches!(
+                        nv,
+                        serde_json::Value::String(_) | serde_json::Value::Number(_) | serde_json::Value::Bool(_)
+                    );
+                    if !is_scalar {
+                        return Err(format!("Неверный тип добавленного элемента {}[{}]: {}", shown, i, json_leaf_type(nv)));
+                    }
+                    if let Some(first) = a.first() {
+                        let expected = json_leaf_type(first);
+                        let actual = json_leaf_type(nv);
+                        if expected != actual {
+                            return Err(format!(
+                                "Неверный тип добавленного элемента {}[{}]: ожидалось {}, стало {}",
+                                shown, i, expected, actual
+                            ));
+                        }
+                    }
+                }
             }
             Ok(())
         }
@@ -1792,15 +2683,17 @@ fn merge_settings(config: &mut serde_json::Value, settings: serde_json::Value) {
 }
 
 fn validate_keepalive(config: &serde_json::Value) -> Result<(), String> {
-    let Some(keepalive) = config.get("tunnel").and_then(|t| t.get("keepalive_secs")) else {
-        return Ok(());
-    };
-    let Some(secs) = keepalive.as_u64() else {
-        return Err("Некорректное значение keepalive_secs: ожидалось целое число от 0 до 3600".to_string());
-    };
-    if secs > 3600 {
-        return Err(format!("Некорректное значение keepalive_secs: {} (должно быть от 0 до 3600)", secs));
+    let tunnel = config.get("tunnel");
+    if let Some(keepalive) = tunnel.and_then(|t| t.get("keepalive_secs")) {
+        let Some(secs) = keepalive.as_u64() else {
+            return Err("Некорректное значение keepalive_secs: ожидалось целое число от 0 до 3600".to_string());
+        };
+        if secs > 3600 {
+            return Err(format!("Некорректное значение keepalive_secs: {} (должно быть от 0 до 3600)", secs));
+        }
     }
+    parse_tunnel_range(tunnel, "restart_delay_secs", 10, 1, 3600)?;
+    parse_tunnel_range(tunnel, "restart_max_attempts", 0, 0, 1000)?;
     Ok(())
 }
 
@@ -1810,7 +2703,7 @@ fn get_settings() -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-fn save_settings(app: AppHandle, settings: serde_json::Value) -> Result<(), String> {
+fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: serde_json::Value) -> Result<(), String> {
     // Check for corrupted source before loading.
     // Decision: do not fail save on corrupted source. Back up to .bak, eprintln, emit
     // "config-corrupted", and continue with {} as base + merge. This preserves
@@ -1850,7 +2743,9 @@ fn save_settings(app: AppHandle, settings: serde_json::Value) -> Result<(), Stri
     }
     validate_keepalive(&config)?;
 
-    save_config(&config)
+    save_config(&config)?;
+    set_secrets_from_config(&state.secrets, &config);
+    Ok(())
 }
 
 /// remote_spec format (ssh -R): [bind:]remote_port:host:hostport
@@ -1998,38 +2893,127 @@ mod tests {
 
     #[test]
     fn family_key_uses_base_model_tag() {
-        let tags = vec![serde_json::json!("base_model:Qwen/Qwen3-30B"), serde_json::json!("gguf")];
-        assert_eq!(family_key("someuser/Qwen3-30B-GGUF", &tags), "qwen3-30b");
+        let tags = vec![serde_json::json!("base_model:Qwen/Qwen3-30B"), serde_json::json!("basalt")];
+        assert_eq!(family_key("someuser/Qwen3-30B-Basalt", &tags), "qwen3-30b");
     }
 
     #[test]
     fn family_key_keeps_size_strips_quant() {
-        // Quant/GGUF suffixes and shards are stripped; size and architecture stay.
-        assert_eq!(family_key("Baiyunbuche/Qwen3-30B-A3B-GGUF", &[]), "qwen3-30b-a3b");
+        // Quant/Basalt suffixes and shards are stripped; size and architecture stay.
+        assert_eq!(family_key("Baiyunbuche/Qwen3-30B-A3B-Basalt", &[]), "qwen3-30b-a3b");
         assert_eq!(family_key("Qwen3-30B-A3B-Q4_K_M", &[]), "qwen3-30b-a3b");
         assert_eq!(family_key("Qwen3-30B-A3B-Q8_0-00001-of-00002", &[]), "qwen3-30b-a3b");
-        assert_eq!(family_key("u/Qwen3-8B-GGUF", &[]), "qwen3-8b");
-        assert_ne!(family_key("u/Qwen3-8B-GGUF", &[]), family_key("u/Qwen3-30B-GGUF", &[]));
+        assert_eq!(family_key("u/Qwen3-8B-Basalt", &[]), "qwen3-8b");
+        assert_ne!(family_key("u/Qwen3-8B-Basalt", &[]), family_key("u/Qwen3-30B-Basalt", &[]));
+        assert_eq!(family_key("Qwen4-35B-A3B-Basalt", &[]), "qwen4-35b-a3b");
+        assert_eq!(family_key("Qwen4-35B-A3B-Q8_0.basalt", &[]), "qwen4-35b-a3b");
+        assert_eq!(family_key("Qwen3.8-FN-Q8_0.basalt", &[]), "qwen3.8-fn");
+        assert_eq!(family_key("Qwen3.8-FN-UD-IQ1_M.basalt", &[]), "qwen3.8-fn");
+        assert_eq!(family_key("Qwen3.8-FN-UD-Q4_K_XL.basalt", &[]), "qwen3.8-fn");
+        for name in ["Qwen3.8-FN-Q4_0.basalt", "Qwen3.8-FN-Q6_K.basalt", "Qwen3.8-FN-NVFP4.basalt", "Qwen3.8-FN-NVFP4-DQ6_K.basalt", "Qwen3.8-FN-DQ8.basalt", "Qwen3.8-FN-NVFP4-DQ8.basalt"] {
+            assert_eq!(family_key(name, &[]), "qwen3.8-fn", "{}", name);
+        }
+        // Documented no-badge case: FN != Flash-Next.
+        assert_ne!(family_key("jesdga/Qwen3.8-Flash-Next-Basalt", &[]), family_key("Qwen3.8-FN-Q8_0.basalt", &[]));
+        // Exact key keeps the quant.
+        assert_eq!(normalize_model_key("Qwen4-35B-A3B-Q8_0.basalt"), "qwen4-35b-a3b-q8_0");
+        assert_ne!(normalize_model_key("Qwen4-35B-A3B-Q8_0.basalt"), normalize_model_key("Qwen4-35B-A3B-Basalt"));
     }
 
     #[test]
-    fn download_url_targets_largest_sibling() {
+    fn model_files_url_and_list_validation() {
         assert_eq!(
-            model_files_url("Qwen/Qwen3-30B-A3B-GGUF"),
-            "https://huggingface.co/api/models/Qwen/Qwen3-30B-A3B-GGUF?blobs=true"
+            model_files_url("Qwen/Qwen3-30B-A3B-Basalt"),
+            "https://huggingface.co/api/models/Qwen/Qwen3-30B-A3B-Basalt?blobs=true"
         );
-        let siblings = vec![
-            serde_json::json!({"rfilename": "README.md", "size": 10}),
-            serde_json::json!({"rfilename": "model-Q4_K_M.gguf", "size": 100}),
-            serde_json::json!({"rfilename": "model-Q8_0.GGUF", "size": 200}),
-            serde_json::json!({"rfilename": "no-size.gguf"}),
-        ];
-        assert_eq!(
-            pick_largest_gguf(&siblings),
-            Some(("model-Q8_0.GGUF".to_string(), 200))
-        );
-        assert_eq!(pick_largest_gguf(&[serde_json::json!({"rfilename": "x.txt", "size": 1})]), None);
-        assert_eq!(encode_rfilename("sub dir/a b.gguf"), "sub%20dir/a%20b.gguf");
+        let siblings = serde_json::json!([
+            {"rfilename": "README.md", "size": 10},
+            {"rfilename": "model-Q4_K_M.basalt", "size": 100},
+            {"rfilename": "model-Q8_0.BASALT", "size": 200},
+            {"rfilename": "no-size.basalt"}
+        ]);
+        let files = basalt_files_from_siblings(&siblings);
+        let names: Vec<&str> = files.iter().map(|f| f.rfilename.as_str()).collect();
+        assert_eq!(names, vec!["model-Q8_0.BASALT", "model-Q4_K_M.basalt", "no-size.basalt"]);
+        assert_eq!(files[2].size_bytes, 0);
+        assert_eq!(encode_rfilename("sub dir/a b.basalt"), "sub%20dir/a%20b.basalt");
+        assert!(validate_rfilename("sub/x.basalt", &files).is_err());
+        let files_with_sub = vec![ModelFile { rfilename: "sub/x.basalt".to_string(), size_bytes: 5 }];
+        assert!(validate_rfilename("sub/x.basalt", &files_with_sub).is_ok());
+        assert!(validate_rfilename("sub/X.basalt", &files_with_sub).is_err());
+    }
+
+    #[test]
+    fn catalog_and_search_urls_use_basalt_filter() {
+        let c = catalog_url(50);
+        assert!(c.contains("filter=basalt"), "{}", c);
+        assert!(c.contains("limit=50"), "{}", c);
+        assert!(!c.contains("pipeline_tag"), "{}", c);
+        let q = search_url("qwen model", 20);
+        assert!(q.contains("search=qwen%20model"), "{}", q);
+        assert!(q.contains("filter=basalt"), "{}", q);
+        assert!(!q.contains("pipeline_tag"), "{}", q);
+    }
+
+    #[test]
+    fn parse_hf_models_response_fixtures() {
+        let body = r#"[{"id":"a/one","tags":["basalt"]},{"id":"b/two","tags":["other"]}]"#;
+        let models = parse_hf_models_response(200, body).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "a/one");
+        assert!(parse_hf_models_response(404, body).is_err());
+        assert!(parse_hf_models_response(500, "{}").is_err());
+        assert!(parse_hf_models_response(200, "not json").is_err());
+        assert!(parse_hf_models_response(200, "{}").is_err());
+    }
+
+    #[test]
+    fn parse_model_files_response_fixtures() {
+        let body = r#"{"siblings":[{"rfilename":"a.basalt","size":10},{"rfilename":"b.basalt"},{"rfilename":"c.txt","size":1}]}"#;
+        let files = parse_model_files_response(200, body).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].rfilename, "a.basalt");
+        assert_eq!(files[1].size_bytes, 0);
+        assert!(parse_model_files_response(404, body).is_err());
+        assert!(parse_model_files_response(500, body).is_err());
+        assert!(parse_model_files_response(200, "{bad").is_err());
+    }
+
+    #[test]
+    fn validate_model_id_allowlist() {
+        for bad in [
+            "../x", "a?b/c", "a#b/c", "a/b/c", "/a", "a/", "a//b", "a\\b", "%2e%2e/x", "-a/b", "a/..",
+            "a/b..c", "",
+        ] {
+            assert!(validate_model_id(bad).is_err(), "expected reject: {}", bad);
+        }
+        assert!(validate_model_id("ok/repo").is_ok());
+        assert!(validate_model_id("org/model.v1_test").is_ok());
+    }
+
+    #[test]
+    fn validate_rfilename_syntax_cases() {
+        for bad in [
+            "/x.basalt", "C:/x.basalt", "C:x.basalt", "\\x.basalt", "sub\\x.basalt", "../x.basalt",
+            "a/./b.basalt", "a//b.basalt", "x.txt", "", "a/\u{0007}b.basalt",
+        ] {
+            assert!(validate_rfilename_syntax(bad).is_err(), "expected reject: {:?}", bad);
+        }
+        let too_long = format!("{}.basalt", "a".repeat(510));
+        assert!(validate_rfilename_syntax(&too_long).is_err());
+        assert!(validate_rfilename_syntax("sub/x.basalt").is_ok());
+        assert!(validate_rfilename_syntax("My Model (v1)+.basalt").is_ok());
+    }
+
+    #[test]
+    fn model_ext_case_insensitive() {
+        assert!(is_model_ext(Path::new("a.basalt")));
+        assert!(is_model_ext(Path::new("a.BASALT")));
+        assert!(is_model_ext(Path::new("a.Basalt")));
+        assert!(!is_model_ext(Path::new("a.txt")));
+        assert_eq!(strip_model_ext("Model.BASALT"), "Model");
+        assert_eq!(strip_model_ext("Model.basalt"), "Model");
+        assert_eq!(strip_model_ext("Model.txt"), "Model.txt");
     }
 
     #[test]
@@ -2247,7 +3231,7 @@ Host other
 
     #[test]
     fn parse_extra_args_windows_path() {
-        assert_eq!(parse_extra_args(r"--model C:\Models\q.gguf").args, vec!["--model", r"C:\Models\q.gguf"]);
+        assert_eq!(parse_extra_args(r"--model C:\Models\q.basalt").args, vec!["--model", r"C:\Models\q.basalt"]);
     }
 
     #[test]
@@ -2257,9 +3241,9 @@ Host other
 
     #[test]
     fn parse_extra_args_unbalanced() {
-        let p = parse_extra_args(r#"--model "C:\My Models\q.gguf"#);
+        let p = parse_extra_args(r#"--model "C:\My Models\q.basalt"#);
         assert!(p.used_fallback);
-        assert_eq!(p.args, vec!["--model", "\"C:\\My", "Models\\q.gguf"]);
+        assert_eq!(p.args, vec!["--model", "\"C:\\My", "Models\\q.basalt"]);
     }
 
     #[test]
@@ -2288,9 +3272,12 @@ Host other
         let pv = preview_basalt_launch(cfg).unwrap();
         assert_eq!(pv.exe, lc.exe);
         assert_eq!(pv.dir, lc.dir);
-        assert_eq!(pv.args, lc.args);
-        assert_eq!(pv.display, r#"cd "/cfg" && "/opt/basalt" --api-key "sk-a b""#);
+        assert_eq!(pv.args, vec!["--api-key", "[REDACTED]"]);
+        assert_eq!(pv.display, r#"cd "/cfg" && "/opt/basalt" --api-key [REDACTED]"#);
+        assert!(pv.redacted);
         assert!(!pv.used_fallback);
+        assert_eq!(pv.effective_config, None);
+        assert!(pv.ignored_manual_flags.is_empty());
     }
 
     #[test]
@@ -2299,14 +3286,24 @@ Host other
             exe: "a b".into(),
             dir: Some("d\"x".into()),
             args: vec!["".into(), "ok".into()],
+            env_path: None,
             used_fallback: false,
+            needs_api_key_file: false,
+            api_key: None,
+            effective_config: None,
+            ignored_manual_flags: vec![],
         };
         assert_eq!(render_display(&lc), r#"cd "d\"x" && "a b" "" ok"#);
         let lc2 = LaunchConfig {
             exe: r"C:\x\b.exe".into(),
             dir: None,
             args: vec![],
+            env_path: None,
             used_fallback: false,
+            needs_api_key_file: false,
+            api_key: None,
+            effective_config: None,
+            ignored_manual_flags: vec![],
         };
         assert_eq!(render_display(&lc2), "\"C:\\x\\b.exe\"");
         assert_eq!(preview_basalt_launch(serde_json::json!({"basalt_extra_args": "--x \"a"})).unwrap().used_fallback, true);
@@ -2327,9 +3324,9 @@ Host other
     #[test]
     fn scan_models_in_roundtrip() {
         let dir = test_dir("scan-roundtrip");
-        std::fs::write(dir.join("a.gguf"), b"x").unwrap();
+        std::fs::write(dir.join("a.basalt"), b"x").unwrap();
         std::fs::create_dir_all(dir.join("nested/sub")).unwrap();
-        std::fs::write(dir.join("nested/sub/b.gguf"), b"yy").unwrap();
+        std::fs::write(dir.join("nested/sub/b.basalt"), b"yy").unwrap();
         let models = scan_models_in(&dir).unwrap();
         let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["a", "nested/sub/b"]);
@@ -2340,7 +3337,7 @@ Host other
     #[test]
     fn scan_is_case_insensitive() {
         let dir = test_dir("scan-case");
-        std::fs::write(dir.join("Model.GGUF"), b"x").unwrap();
+        std::fs::write(dir.join("Model.BASALT"), b"x").unwrap();
         let models = scan_models_in(&dir).unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].name, "Model");
@@ -2348,11 +3345,13 @@ Host other
     }
 
     #[test]
-    fn scan_skips_dirs_and_non_gguf() {
+    fn scan_skips_dirs_and_non_model() {
         let dir = test_dir("scan-skip");
-        std::fs::create_dir_all(dir.join("folder.gguf")).unwrap();
+        std::fs::create_dir_all(dir.join("folder.basalt")).unwrap();
         std::fs::write(dir.join("z.txt"), b"x").unwrap();
-        std::fs::write(dir.join("ok.gguf"), b"x").unwrap();
+        std::fs::write(dir.join("old.gguf"), b"x").unwrap();
+        assert!(!is_model_ext(Path::new("old.gguf")));
+        std::fs::write(dir.join("ok.basalt"), b"x").unwrap();
         let models = scan_models_in(&dir).unwrap();
         assert_eq!(models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["ok"]);
         assert!(scan_models_in(&dir.join("missing")).unwrap().is_empty());
@@ -2363,9 +3362,9 @@ Host other
     fn scan_recurses_depth_capped_and_skips_symlink_dirs() {
         let dir = test_dir("scan-depth");
         std::fs::create_dir_all(dir.join("1/2/3")).unwrap();
-        std::fs::write(dir.join("1/2/3/visible.gguf"), b"x").unwrap();
+        std::fs::write(dir.join("1/2/3/visible.basalt"), b"x").unwrap();
         std::fs::create_dir_all(dir.join("1/2/3/4")).unwrap();
-        std::fs::write(dir.join("1/2/3/4/too-deep.gguf"), b"x").unwrap();
+        std::fs::write(dir.join("1/2/3/4/too-deep.basalt"), b"x").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&dir, dir.join("link")).unwrap();
 
@@ -2391,18 +3390,18 @@ Host other
     #[test]
     fn normalize_strips_shard_suffix() {
         assert_eq!(
-            normalize_model_key("Qwen3-30B-A3B-Q4_K_M-00001-of-00002.gguf"),
+            normalize_model_key("Qwen3-30B-A3B-Q4_K_M-00001-of-00002.basalt"),
             "qwen3-30b-a3b-q4_k_m"
         );
-        assert_eq!(normalize_model_key("org/repo-GGUF"), "repo");
-        assert_eq!(normalize_model_key(r"a\b\X.GGUF"), "x");
+        assert_eq!(normalize_model_key("org/repo-Basalt"), "repo");
+        assert_eq!(normalize_model_key(r"a\b\X.BASALT"), "x");
     }
 
     #[test]
     fn family_key_normalizes_org_tag() {
         let tags = vec![serde_json::json!("base_model:Qwen/Qwen3-30B-A3B")];
         assert_eq!(
-            family_key("x/Qwen3-30B-A3B-GGUF", &tags),
+            family_key("x/Qwen3-30B-A3B-Basalt", &tags),
             family_key("Qwen3-30B-A3B-Q4_K_M-00001-of-00002", &[])
         );
     }
@@ -2411,18 +3410,18 @@ Host other
     fn catalog_marks_exact_and_family() {
         let family_local = vec![local("Qwen3-30B-A3B-Q4_K_M")];
         let groups = build_catalog(
-            vec![(model_info("Qwen/Qwen3-30B-A3B-GGUF", 100), vec![])],
+            vec![(model_info("Qwen/Qwen3-30B-A3B-Basalt", 100), vec![])],
             Some(&family_local),
         );
         let m = &groups[0].models[0];
         assert!(m.downloaded);
         assert!(!m.exact_match, "different quant is family, not exact");
-        assert_eq!(m.local_file.as_deref(), Some("Qwen3-30B-A3B-Q4_K_M.gguf"));
+        assert_eq!(m.local_file.as_deref(), Some("Qwen3-30B-A3B-Q4_K_M.basalt"));
         assert!(groups[0].downloaded);
 
-        let exact_local = vec![local("Qwen3-30B-A3B-GGUF")];
+        let exact_local = vec![local("Qwen3-30B-A3B-Basalt")];
         let groups = build_catalog(
-            vec![(model_info("Qwen/Qwen3-30B-A3B-GGUF", 100), vec![])],
+            vec![(model_info("Qwen/Qwen3-30B-A3B-Basalt", 100), vec![])],
             Some(&exact_local),
         );
         assert!(groups[0].models[0].downloaded);
@@ -2468,7 +3467,7 @@ Host other
         let dir = test_dir("scan-perm");
         let locked = dir.join("locked");
         std::fs::create_dir_all(&locked).unwrap();
-        std::fs::write(locked.join("m.gguf"), b"x").unwrap();
+        std::fs::write(locked.join("m.basalt"), b"x").unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         let (local, err) = local_models_for(Some(locked.to_str().unwrap()));
         // Running as root a 0o000 dir is still readable, so either outcome is valid;
@@ -2519,11 +3518,11 @@ Host other
     #[test]
     fn download_repeat_requires_confirmation() {
         let dir = test_dir("download-exists");
-        let existing = dir.join("m.gguf");
+        let existing = dir.join("m.basalt");
         std::fs::write(&existing, b"old").unwrap();
         assert!(ensure_download_target(&existing, false).is_err());
         assert!(ensure_download_target(&existing, true).is_ok());
-        assert!(ensure_download_target(&dir.join("missing.gguf"), false).is_ok());
+        assert!(ensure_download_target(&dir.join("missing.basalt"), false).is_ok());
         assert_eq!(std::fs::read(&existing).unwrap(), b"old");
         remove_dir(&dir);
     }
@@ -2531,7 +3530,7 @@ Host other
     #[test]
     fn download_finalize_error_removes_part() {
         let dir = test_dir("download-finalize");
-        let part = dir.join("x.gguf.part");
+        let part = dir.join("x.basalt.part");
         std::fs::write(&part, b"partial").unwrap();
         let target = dir.join("target-is-a-dir");
         std::fs::create_dir_all(&target).unwrap();
@@ -2772,17 +3771,89 @@ Host other
 
     #[test]
     fn tunnel_attempts_count_consecutive_short_sessions() {
+        // Existing test updated under 0-based semantics (long session resets to 0).
         let short = Duration::from_secs(5);
-        // A spawn that dies quickly is one more consecutive failure.
         assert_eq!(tunnel_next_attempt(0, short), 1);
+        assert_eq!(tunnel_next_attempt(1, short), 2);
+        assert_eq!(tunnel_next_attempt(2, short), 3);
         assert_eq!(tunnel_next_attempt(9, short), 10);
-        assert!(tunnel_next_attempt(TUNNEL_MAX_ATTEMPTS, short) > TUNNEL_MAX_ATTEMPTS);
-        // Only a session that stayed up resets the budget.
+        // A healthy session resets the failure streak to 0.
+        assert_eq!(tunnel_next_attempt(3, TUNNEL_HEALTHY_SESSION), 0);
+        assert_eq!(tunnel_next_attempt(7, Duration::from_secs(61)), 0);
+        // Spawn error is +1 (session 0).
+        assert_eq!(tunnel_next_attempt(2, Duration::ZERO), 3);
+        // Documented sequences: max=3 fails after three short sessions; healthy resets.
+        let mut failures = 0u32;
+        for expected in [1u32, 2, 3] {
+            failures = tunnel_next_attempt(failures, short);
+            assert_eq!(failures, expected);
+        }
+        assert!(failures as u64 >= 3);
+        failures = tunnel_next_attempt(failures, Duration::from_secs(61));
+        assert_eq!(failures, 0);
+        for expected in [1u32, 2, 3] {
+            failures = tunnel_next_attempt(failures, short);
+            assert_eq!(failures, expected);
+        }
+    }
+
+    #[test]
+    fn ssh_args_matches_script() {
+        let launch = TunnelLaunch {
+            host: "root@167.99.134.201".to_string(),
+            port: 2222,
+            remote: "172.19.0.1:8090:127.0.0.1:8080".to_string(),
+            keepalive: 30,
+            delay_secs: 10,
+            max_attempts: 0,
+        };
         assert_eq!(
-            tunnel_next_attempt(TUNNEL_MAX_ATTEMPTS, TUNNEL_HEALTHY_SESSION),
-            1
+            ssh_args(&launch),
+            vec![
+                "-N", "-T", "-p", "2222", "-o", "BatchMode=yes", "-o",
+                "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3", "-o",
+                "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new",
+                "-R", "172.19.0.1:8090:127.0.0.1:8080", "root@167.99.134.201"
+            ]
         );
-        assert_eq!(tunnel_next_attempt(3, TUNNEL_HEALTHY_SESSION), 1);
+    }
+
+    #[test]
+    fn parse_tunnel_launch_ranges_and_defaults() {
+        let base = |extra: serde_json::Value| serde_json::json!({"tunnel": {
+            "ssh_host": "root@example", "ssh_port": 2222,
+            "remote_spec": "172.19.0.1:8090:127.0.0.1:8080", "keepalive_secs": 30,
+            "restart_delay_secs": extra.get("d").cloned().unwrap_or(serde_json::json!(10)),
+            "restart_max_attempts": extra.get("m").cloned().unwrap_or(serde_json::json!(0))
+        }});
+        let defaults = parse_tunnel_launch(&serde_json::json!({"tunnel": {
+            "ssh_host": "root@example", "remote_spec": "172.19.0.1:8090:127.0.0.1:8080"
+        }})).unwrap();
+        assert_eq!(defaults.delay_secs, 10);
+        assert_eq!(defaults.max_attempts, 0);
+        let ok = parse_tunnel_launch(&base(serde_json::json!({"d": 1, "m": 1000}))).unwrap();
+        assert_eq!(ok.delay_secs, 1);
+        assert_eq!(ok.max_attempts, 1000);
+        let err0 = parse_tunnel_launch(&base(serde_json::json!({"d": 0}))).unwrap_err();
+        assert!(err0.contains("минимум 1 с"), "{}", err0);
+        for (d, m) in [
+            (serde_json::json!(4000), serde_json::json!(0)),
+            (serde_json::json!(10), serde_json::json!(1001)),
+            (serde_json::json!("abc"), serde_json::json!(0)),
+            (serde_json::json!(-1), serde_json::json!(0)),
+            (serde_json::json!(1.5), serde_json::json!(0)),
+            (serde_json::json!(null), serde_json::json!(0)),
+            (serde_json::json!(10), serde_json::json!("abc")),
+            (serde_json::json!(10), serde_json::json!(-1)),
+            (serde_json::json!(10), serde_json::json!(1.5)),
+            (serde_json::json!(10), serde_json::json!(null)),
+        ] {
+            assert!(parse_tunnel_launch(&base(serde_json::json!({"d": d, "m": m}))).is_err(), "{:?} {:?}", d, m);
+        }
+        let dash = serde_json::json!({"tunnel": {
+            "ssh_host": "-oProxyCommand=evil", "remote_spec": "172.19.0.1:8090:127.0.0.1:8080"
+        }});
+        assert!(parse_tunnel_launch(&dash).is_err());
     }
 
     #[cfg(unix)]
@@ -2892,5 +3963,515 @@ Host other
             let _ = c.start_kill();
             let _ = reap_fake(c);
         }
+    }
+
+    // ==================== round4-basalt-parity ====================
+
+    #[test]
+    fn effective_config_file_sources() {
+        let dir = test_dir("effective");
+        let cfg_file = dir.join("basalt_config.json");
+        std::fs::write(&cfg_file, b"{}").unwrap();
+
+        let none = serde_json::json!({});
+        assert_eq!(effective_config_file(&none), None);
+
+        let default = serde_json::json!({"basalt_config_dir": dir.to_string_lossy()});
+        assert_eq!(effective_config_file(&default), Some(cfg_file.clone()));
+
+        let manual = serde_json::json!({
+            "basalt_config_dir": dir.to_string_lossy(),
+            "basalt_extra_args": "serve --config other.json --port 1"
+        });
+        assert_eq!(effective_config_file(&manual), Some(PathBuf::from("other.json")));
+
+        let explicit = serde_json::json!({
+            "basalt_config_file": "explicit.json",
+            "basalt_config_dir": dir.to_string_lossy(),
+            "basalt_extra_args": "--config other.json"
+        });
+        assert_eq!(effective_config_file(&explicit), Some(PathBuf::from("explicit.json")));
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn launch_config_default_and_manual_config() {
+        let dir = test_dir("launch-config");
+        let cfg_file = dir.join("basalt_config.json");
+        std::fs::write(&cfg_file, b"{}").unwrap();
+
+        let default_cfg = serde_json::json!({"basalt_config_dir": dir.to_string_lossy()});
+        let lc = launch_config(&default_cfg);
+        assert_eq!(lc.effective_config, Some(cfg_file.to_string_lossy().into_owned()));
+        assert_eq!(lc.args, vec!["serve", "--config", cfg_file.to_string_lossy().as_ref()]);
+
+        // Manual config wins default: default is NOT substituted, serve is not lost/duplicated.
+        let manual_cfg = serde_json::json!({
+            "basalt_config_dir": dir.to_string_lossy(),
+            "basalt_extra_args": "serve --config other.json --port 1"
+        });
+        let lc = launch_config(&manual_cfg);
+        assert_eq!(lc.effective_config, Some("other.json".to_string()));
+        assert_eq!(lc.args, vec!["serve", "--config", "other.json", "--port", "1"]);
+        assert!(lc.ignored_manual_flags.is_empty());
+
+        // Manual config without default file still gives effective config.
+        let manual_only = serde_json::json!({"basalt_extra_args": "--config other.json"});
+        let lc = launch_config(&manual_only);
+        assert_eq!(lc.effective_config, Some("other.json".to_string()));
+        assert_eq!(lc.args, vec!["serve", "--config", "other.json"]);
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn legacy_serve_preserved() {
+        let cfg = serde_json::json!({"basalt_extra_args": "serve --port 8080"});
+        let lc = launch_config(&cfg);
+        assert_eq!(lc.effective_config, None);
+        assert_eq!(lc.args, vec!["serve", "--port", "8080"]);
+        assert_eq!(preview_basalt_launch(cfg).unwrap().args, vec!["serve", "--port", "8080"]);
+    }
+
+    #[test]
+    fn launch_config_strips_manual_flags_and_serve() {
+        let cfg = serde_json::json!({
+            "basalt_config_file": "explicit.json",
+            "basalt_extra_args": "serve --config other.json --port 1"
+        });
+        let lc = launch_config(&cfg);
+        assert_eq!(lc.effective_config, Some("explicit.json".to_string()));
+        assert_eq!(lc.args, vec!["serve", "--config", "explicit.json", "--port", "1"]);
+        assert_eq!(lc.ignored_manual_flags, vec!["--config"]);
+
+        // Quoted value with spaces is one token.
+        let quoted = serde_json::json!({
+            "basalt_config_file": "explicit.json",
+            "basalt_extra_args": "--config \"other file.json\" --port 1"
+        });
+        let lc = launch_config(&quoted);
+        assert_eq!(lc.args, vec!["serve", "--config", "explicit.json", "--port", "1"]);
+        assert_eq!(lc.ignored_manual_flags, vec!["--config"]);
+
+        // --config=value form and trailing --config.
+        let eq = serde_json::json!({
+            "basalt_config_file": "explicit.json",
+            "basalt_extra_args": "--config=other.json --port 1"
+        });
+        let lc = launch_config(&eq);
+        assert_eq!(lc.args, vec!["serve", "--config", "explicit.json", "--port", "1"]);
+
+        let trailing = serde_json::json!({
+            "basalt_config_file": "explicit.json",
+            "basalt_extra_args": "--port 1 --config"
+        });
+        let lc = launch_config(&trailing);
+        assert_eq!(lc.args, vec!["serve", "--config", "explicit.json", "--port", "1"]);
+        assert_eq!(lc.ignored_manual_flags, vec!["--config"]);
+
+        // Next token starting with `-` is not eaten.
+        let dash_next = serde_json::json!({
+            "basalt_config_file": "explicit.json",
+            "basalt_extra_args": "--config --port 1"
+        });
+        let lc = launch_config(&dash_next);
+        assert_eq!(lc.args, vec!["serve", "--config", "explicit.json", "--port", "1"]);
+        assert_eq!(lc.ignored_manual_flags, vec!["--config"]);
+    }
+
+    #[test]
+    fn launch_config_strips_manual_key_flags() {
+        let cfg = serde_json::json!({
+            "basalt_api_key": "sk-fieldsecret",
+            "basalt_extra_args": "--api-key \"old key\" --api-key-file old.txt --port 8080"
+        });
+        let lc = launch_config(&cfg);
+        assert!(lc.needs_api_key_file);
+        assert_eq!(lc.api_key.as_deref(), Some("sk-fieldsecret"));
+        assert_eq!(lc.ignored_manual_flags, vec!["--api-key", "--api-key-file"]);
+        assert!(!lc.args.iter().any(|a| a.contains("sk-fieldsecret")));
+        assert!(!lc.args.iter().any(|a| a == "old key" || a == "old.txt"));
+        assert_eq!(lc.args[0], "serve");
+        assert_eq!(lc.args[1], "--api-key-file");
+        let expected = api_key_run_path().unwrap();
+        assert_eq!(lc.args[2], expected.to_string_lossy());
+        assert_eq!(lc.args[3], "--port");
+        assert_eq!(lc.args[4], "8080");
+        assert!(expected.ends_with(format!("basalt-manager/run/api-key.{}", std::process::id())));
+
+        let eq = serde_json::json!({
+            "basalt_api_key": "sk-fieldsecret",
+            "basalt_extra_args": "--api-key=one --api-key-file=two --port 1"
+        });
+        let lc = launch_config(&eq);
+        assert_eq!(lc.args.last().map(|s| s.as_str()), Some("1"));
+        assert!(!lc.args.iter().any(|a| a.contains("one") || a.contains("two")));
+
+        // Next token starting with `-` is not eaten.
+        let dash_next = serde_json::json!({
+            "basalt_api_key": "sk-fieldsecret",
+            "basalt_extra_args": "--api-key --port 1"
+        });
+        let lc = launch_config(&dash_next);
+        assert!(lc.args.contains(&"--port".to_string()));
+        assert!(lc.args.contains(&"1".to_string()));
+    }
+
+    #[test]
+    fn launch_config_manual_key_stays_when_field_empty() {
+        let cfg = serde_json::json!({"basalt_extra_args": "--api-key \"sk-secret123\" --port 1"});
+        let lc = launch_config(&cfg);
+        assert!(!lc.needs_api_key_file);
+        assert_eq!(lc.api_key.as_deref(), Some("sk-secret123"));
+        assert_eq!(lc.args, vec!["--api-key", "sk-secret123", "--port", "1"]);
+        assert_eq!(secrets_from_config(&cfg), vec!["sk-secret123".to_string()]);
+        let pv = preview_basalt_launch(cfg).unwrap();
+        assert_eq!(pv.args, vec!["--api-key", "[REDACTED]", "--port", "1"]);
+        assert!(pv.redacted);
+    }
+
+    #[test]
+    fn preview_masks_api_key() {
+        let cfg = serde_json::json!({"basalt_extra_args": "--api-key sk-secret123 --api-key=sk-eq456"});
+        let pv = preview_basalt_launch(cfg).unwrap();
+        assert!(pv.redacted);
+        assert_eq!(pv.args, vec!["--api-key", "[REDACTED]", "--api-key=[REDACTED]"]);
+        assert!(!pv.display.contains("sk-secret123"), "{}", pv.display);
+        assert!(!pv.display.contains("sk-eq456"), "{}", pv.display);
+    }
+
+    #[test]
+    fn preview_rejects_model_alias_with_effective_config() {
+        for extra in ["--model foo", "--model=foo", "--alias foo", "--alias=foo"] {
+            let cfg = serde_json::json!({
+                "basalt_config_file": "explicit.json",
+                "basalt_extra_args": extra
+            });
+            assert!(preview_basalt_launch(cfg.clone()).is_err(), "{}", extra);
+            assert!(reject_launch_model_args(&launch_config(&cfg)).is_err(), "{}", extra);
+        }
+        let legacy = serde_json::json!({"basalt_extra_args": "--model foo"});
+        assert!(reject_launch_model_args(&launch_config(&legacy)).is_ok());
+        assert!(preview_basalt_launch(legacy).is_ok());
+    }
+
+    #[test]
+    fn launch_config_secrets_field_and_manual() {
+        let cfg = serde_json::json!({
+            "basalt_api_key": "sk-fieldsecret",
+            "basalt_extra_args": "--api-key manualsecret"
+        });
+        assert_eq!(
+            secrets_from_config(&cfg),
+            vec!["sk-fieldsecret".to_string(), "manualsecret".to_string()]
+        );
+        assert!(secrets_from_config(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn merge_env_path_separators() {
+        let existing = OsStr::new("A:B");
+        assert_eq!(merge_env_path(existing, "C;D", ';'), Some(OsString::from("C;D;A;B")));
+        assert_eq!(merge_env_path(existing, "C:D", ':'), Some(OsString::from("C:D:A:B")));
+        assert_eq!(merge_env_path(existing, "  ", ':'), None);
+        assert_eq!(merge_env_path(existing, " ; ; ", ';'), None);
+        assert_eq!(merge_env_path(OsStr::new(""), "C", ':'), Some(OsString::from("C")));
+        assert_eq!(percent_lit(), path_list_separator().to_string());
+        let lc = launch_config(&serde_json::json!({"basalt_env_path": "C:\\venv\\bin"}));
+        let env = lc.env_path.unwrap();
+        let text = env.to_string_lossy();
+        assert!(text.starts_with("C:\\venv\\bin"), "{}", text);
+    }
+
+    fn percent_lit() -> String {
+        if cfg!(windows) { ";".to_string() } else { ":".to_string() }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_key_file_private_permissions_and_content() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = test_dir("key-file");
+        let path = run_api_key_path_in(&base, 4242);
+        assert_eq!(api_key_file_name(4242), "api-key.4242");
+        assert!(path.ends_with("basalt-manager/run/api-key.4242"));
+        write_api_key_file(&path, "sk-secret123").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sk-secret123\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let run_mode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(run_mode, 0o700);
+        let cfg_mode = std::fs::metadata(path.parent().unwrap().parent().unwrap()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(cfg_mode, 0o700);
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn cleanup_stale_key_files_dead_live_current() {
+        let base = test_dir("stale-keys");
+        let run_dir = base.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(25 * 3600);
+        let make = |name: &str, old_mtime: bool| -> PathBuf {
+            let p = run_dir.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            if old_mtime {
+                let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+                f.set_modified(old).unwrap();
+            }
+            p
+        };
+        let current = std::process::id();
+        let dead = 4_000_000u32;
+        let stale_dead = make(&format!("api-key.{}", dead), true);
+        let fresh_dead = make(&format!("api-key.{}", dead + 1), false);
+        let current_file = make(&format!("api-key.{}", current), true);
+        let live_pid = 1u32;
+        let live_file = make(&format!("api-key.{}", live_pid), true);
+        cleanup_stale_key_files(&run_dir, SystemTime::now(), current);
+        assert!(!stale_dead.exists(), "stale dead pid removed");
+        assert!(fresh_dead.exists(), "fresh file kept");
+        assert!(current_file.exists(), "current pid kept");
+        if is_pid_alive(live_pid) {
+            assert!(live_file.exists(), "live pid kept");
+        }
+        assert!(is_pid_alive(current));
+        remove_dir(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_config_writes_0600_always_and_dirs_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        for with_key in [false, true] {
+            let base = test_dir(if with_key { "save-cfg-key" } else { "save-cfg-nokey" });
+            let app_dir = base.join("basalt-manager");
+            let path = app_dir.join("config.json");
+            let cfg = if with_key {
+                serde_json::json!({"basalt_api_key": "sk-secret123"})
+            } else {
+                serde_json::json!({"basalt_path": "/opt/basalt"})
+            };
+            save_config_in(&path, &cfg).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config.json 0600 always");
+            let dir_mode = std::fs::metadata(&app_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "config dir 0700");
+            assert_eq!(read_json(&path), cfg);
+            let leftovers: Vec<_> = std::fs::read_dir(&app_dir)
+                .unwrap()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .filter(|n| n.contains(".tmp."))
+                .collect();
+            assert!(leftovers.is_empty(), "tmp removed");
+            remove_dir(&base);
+        }
+    }
+
+    #[test]
+    fn finalize_download_with_branches() {
+        let dir = test_dir("finalize-with");
+        // Success without existing dest.
+        let part = dir.join("a.part");
+        let dest = dir.join("a.basalt");
+        let old = dir.join("a.basalt.old.1");
+        std::fs::write(&part, b"new").unwrap();
+        finalize_download_with(&part, &dest, &old, |f, t| std::fs::rename(f, t)).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert!(!part.exists());
+
+        // Existing dest swapped through old and old removed.
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::write(&part, b"new2").unwrap();
+        finalize_download_with(&part, &dest, &old, |f, t| std::fs::rename(f, t)).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new2");
+        assert!(!old.exists());
+
+        // First rename fails: dest untouched, part removed.
+        std::fs::write(&dest, b"old3").unwrap();
+        std::fs::write(&part, b"new3").unwrap();
+        let err = finalize_download_with(&part, &dest, &old, |_f, _t| {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "first fail"))
+        })
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old3");
+        assert!(!part.exists());
+
+        // Second rename fails: old restored to dest, Err mentions old path.
+        std::fs::write(&dest, b"old4").unwrap();
+        std::fs::write(&part, b"new4").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let err = finalize_download_with(&part, &dest, &old, |f, t| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            if n == 2 {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "second fail"))
+            } else {
+                std::fs::rename(f, t)
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains(&old.to_string_lossy().to_string()), "{}", err);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old4");
+        assert!(!old.exists());
+        assert!(!part.exists());
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn recover_old_downloads_sweep() {
+        let dir = test_dir("recover-old");
+        let nested = dir.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        // dest absent, multiple olds: newest restored, rest removed.
+        std::fs::write(dir.join("a.basalt.old.100"), b"older").unwrap();
+        std::fs::write(dir.join("a.basalt.old.200"), b"newest").unwrap();
+        // dest exists: old removed, dest kept.
+        std::fs::write(dir.join("b.basalt"), b"current").unwrap();
+        std::fs::write(dir.join("b.basalt.old.5"), b"leftover").unwrap();
+        // nested recovered.
+        std::fs::write(nested.join("c.basalt.old.7"), b"nested").unwrap();
+
+        recover_old_downloads(&dir);
+        assert_eq!(std::fs::read(dir.join("a.basalt")).unwrap(), b"newest");
+        assert!(!dir.join("a.basalt.old.100").exists());
+        assert!(!dir.join("a.basalt.old.200").exists());
+        assert_eq!(std::fs::read(dir.join("b.basalt")).unwrap(), b"current");
+        assert!(!dir.join("b.basalt.old.5").exists());
+        assert_eq!(std::fs::read(nested.join("c.basalt")).unwrap(), b"nested");
+        assert!(!nested.join("c.basalt.old.7").exists());
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn logs_ring_cap_overflow_clear() {
+        let mut buf = LogBuffer::new();
+        for i in 0..LOG_CAP {
+            buf.push("basalt", "stdout", format!("line {}", i));
+        }
+        assert_eq!(buf.lines.len(), 2000);
+        assert_eq!(buf.lines.front().unwrap().seq, 1);
+        buf.push("basalt", "stderr", "extra".to_string());
+        assert_eq!(buf.lines.len(), 2000);
+        assert_eq!(buf.lines.front().unwrap().seq, 2);
+        let all = buf.since(None);
+        assert_eq!(all.last().unwrap().seq, 2001);
+        assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
+        let since = buf.since(Some(2000));
+        assert_eq!(since.len(), 1);
+        assert_eq!(since[0].seq, 2001);
+        assert_eq!(since[0].source, "basalt");
+        assert_eq!(since[0].stream, "stderr");
+        buf.clear();
+        assert!(buf.since(None).is_empty());
+        buf.push("ssh", "stdout", "after clear".to_string());
+        assert_eq!(buf.since(None)[0].seq, 2002, "clear keeps seq");
+    }
+
+    #[test]
+    fn get_logs_since_and_clear_helpers() {
+        let mut buf = LogBuffer::new();
+        buf.push("basalt", "stdout", "a".into());
+        buf.push("ssh", "stderr", "b".into());
+        assert_eq!(buf.since(None).len(), 2);
+        assert_eq!(buf.since(Some(1)).len(), 1);
+        assert_eq!(buf.since(Some(0)).len(), 2);
+        assert!(buf.since(Some(2)).is_empty());
+        buf.clear();
+        assert!(buf.since(None).is_empty());
+    }
+
+    #[test]
+    fn redact_log_line_secrets() {
+        let secret = "sk secret123";
+        let secrets = vec![secret.to_string()];
+        let raw = redact_log_line("using sk secret123 now", &secrets);
+        assert!(!raw.contains(secret), "{}", raw);
+        assert!(raw.contains("[REDACTED]"));
+        let enc = urlencoding::encode(secret).into_owned();
+        let url_line = redact_log_line(&format!("url=sk%20secret123&x=1"), &secrets);
+        assert!(!url_line.contains(&enc), "{}", url_line);
+        let plus_line = redact_log_line("plus sk+secret123 end", &secrets);
+        assert!(!plus_line.contains("sk+secret123"), "{}", plus_line);
+        // Short secret (<6) does not corrupt the log.
+        let short = vec!["abc".to_string()];
+        assert_eq!(redact_log_line("value abc ok", &short), "value abc ok");
+        // --api-key forms masked.
+        let flag = redact_log_line("run --api-key sk-abcdef --api-key=xyz --api-key-file /tmp/key --api-key-file=/tmp/k2", &[]);
+        assert!(!flag.contains("sk-abcdef"), "{}", flag);
+        assert!(!flag.contains("xyz"), "{}", flag);
+        assert!(!flag.contains("/tmp/key"), "{}", flag);
+        assert!(flag.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn current_secret_updated_on_save_settings() {
+        let secrets = RwLock::new(vec![]);
+        let cfg = serde_json::json!({"basalt_api_key": "sk-first123", "basalt_extra_args": "--api-key manualkey"});
+        set_secrets_from_config(&secrets, &cfg);
+        assert_eq!(secrets.read().unwrap().clone(), vec!["sk-first123".to_string(), "manualkey".to_string()]);
+        let updated = serde_json::json!({"basalt_api_key": "sk-second456"});
+        set_secrets_from_config(&secrets, &updated);
+        assert_eq!(secrets.read().unwrap().clone(), vec!["sk-second456".to_string()]);
+        secrets.write().unwrap().clear();
+        assert!(secrets.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn check_types_append_rules() {
+        // models: [] -> object with non-empty model ok.
+        assert!(check_types("", &serde_json::json!({"models": []}), &serde_json::json!({"models": [{"model": "m.basalt"}]})).is_ok());
+        // models: [] -> string rejected.
+        assert!(check_types("", &serde_json::json!({"models": []}), &serde_json::json!({"models": ["m.basalt"]})).is_err());
+        // models append object without model rejected.
+        assert!(check_types("", &serde_json::json!({"models": []}), &serde_json::json!({"models": [{"gpu": 0}]})).is_err());
+        assert!(check_types("", &serde_json::json!({"models": []}), &serde_json::json!({"models": [{"model": ""}]})).is_err());
+        // Type change of existing models[0].model rejected.
+        assert!(check_types(
+            "",
+            &serde_json::json!({"models": [{"model": "a.basalt"}]}),
+            &serde_json::json!({"models": [{"model": 1}]})
+        ).is_err());
+        // Existing model entry type change rejected.
+        assert!(check_types(
+            "",
+            &serde_json::json!({"models": [{"model": "a.basalt"}]}),
+            &serde_json::json!({"models": ["a.basalt"]})
+        ).is_err());
+        // Other array: same scalar type append ok; wrong type rejected.
+        assert!(check_types(
+            "",
+            &serde_json::json!({"server": {"allowed-host": ["a"]}}),
+            &serde_json::json!({"server": {"allowed-host": ["a", "b"]}})
+        ).is_ok());
+        assert!(check_types(
+            "",
+            &serde_json::json!({"server": {"allowed-host": ["a"]}}),
+            &serde_json::json!({"server": {"allowed-host": ["a", 1]}})
+        ).is_err());
+        assert!(check_types(
+            "",
+            &serde_json::json!({"server": {"allowed-host": ["a"]}}),
+            &serde_json::json!({"server": {"allowed-host": ["a", {}]}})
+        ).is_err());
+        // Empty original array accepts scalars only.
+        assert!(check_types(
+            "",
+            &serde_json::json!({"engine": {"control-vector-layer-range": []}}),
+            &serde_json::json!({"engine": {"control-vector-layer-range": [0, 5]}})
+        ).is_ok());
+        assert!(check_types(
+            "",
+            &serde_json::json!({"engine": {"control-vector-layer-range": []}}),
+            &serde_json::json!({"engine": {"control-vector-layer-range": [[]]}})
+        ).is_err());
+        // Shrinking array still rejected.
+        assert!(check_types(
+            "",
+            &serde_json::json!({"models": [{"model": "a.basalt"}]}),
+            &serde_json::json!({"models": []})
+        ).is_err());
     }
 }

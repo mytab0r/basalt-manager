@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Button } from "@/components/ui/button";
@@ -7,6 +7,20 @@ import { Input } from "@/components/ui/input";
 import { Listbox } from "@/components/ui/listbox";
 import { Tooltip } from "@/components/ui/tooltip";
 import { parseBasaltStatus, parseTunnelStatus, type StatusInfo } from "@/lib/status";
+import { schemaFields, type SchemaField } from "@/lib/basaltSchema";
+import {
+  setAtPath,
+  getAtPath,
+  collectRawLeaves,
+  deriveExplicitManualConfig,
+  parseFieldInput,
+  validateModelsEntries,
+  isSecretKey,
+  registryKey,
+  CLI_ONLY_KEYS,
+  type ConfigLeaf,
+  type FieldSpec,
+} from "@/lib/config";
 import {
   Play, Square, AlertCircle, Search, Download,
   HardDrive, Cpu, ArrowUpCircle, Server, Network, FolderOpen, Sun, Moon, Settings as SettingsIcon, Info, X, ChevronDown, Loader2, RefreshCw
@@ -45,6 +59,30 @@ interface LaunchPreview {
   args: string[];
   display: string;
   used_fallback: boolean;
+  redacted: boolean;
+  effective_config: string | null;
+  ignored_manual_flags: string[];
+}
+
+interface ModelFile {
+  rfilename: string;
+  size_bytes: number;
+}
+
+interface LogLine {
+  seq: number;
+  source: "basalt" | "ssh";
+  stream: "stdout" | "stderr";
+  text: string;
+}
+
+interface FilePickerState {
+  modelId: string;
+  requestSeq: number;
+  files: ModelFile[];
+  loading: boolean;
+  error: string | null;
+  selected: string | null;
 }
 
 interface ConfigStamp {
@@ -83,11 +121,16 @@ interface TunnelSettings {
   ssh_port: number;
   remote_spec: string;
   keepalive_secs: number;
+  restart_delay_secs: number;
+  restart_max_attempts: number;
 }
 
 interface AppSettings {
   basalt_path?: string;
   basalt_config_dir?: string;
+  basalt_config_file?: string;
+  basalt_api_key?: string;
+  basalt_env_path?: string;
   basalt_url?: string;
   basalt_extra_args?: string;
   models_dir?: string;
@@ -144,66 +187,11 @@ function isAbsolutePath(p: string): boolean {
   return /^([A-Za-z]:[\\/]|\/)/.test(p);
 }
 
-interface ConfigLeaf {
-  path: string;
-  segments: (string | number)[];
-  value: unknown;
-  type: "string" | "number" | "boolean" | "null";
-}
-
-function flattenLeaves(value: unknown, segments: (string | number)[] = []): ConfigLeaf[] {
-  if (value !== null && typeof value === "object") {
-    const entries: [string | number, unknown][] = Array.isArray(value)
-      ? value.map((v, i) => [i, v] as [number, unknown])
-      : Object.entries(value as Record<string, unknown>);
-    return entries.flatMap(([k, v]) => flattenLeaves(v, [...segments, k]));
-  }
-  const path = segments.reduce<string>(
-    (acc, seg) => (typeof seg === "number" ? `${acc}[${seg}]` : acc ? `${acc}.${seg}` : String(seg)),
-    "",
-  );
-  const type = value === null ? "null" : typeof value === "number" ? "number" : typeof value === "boolean" ? "boolean" : "string";
-  return [{ path, segments, value, type }];
-}
-
-function setAtPath(root: unknown, segments: (string | number)[], next: unknown): unknown {
-  if (segments.length === 0) return next;
-  const [head, ...rest] = segments;
-  if (Array.isArray(root)) {
-    const copy = root.slice();
-    copy[head as number] = setAtPath(copy[head as number], rest, next);
-    return copy;
-  }
-  const obj = { ...(root as Record<string, unknown>) };
-  obj[head as string] = setAtPath(obj[head as string], rest, next);
-  return obj;
-}
-
-const CONFIG_REGISTRY: Record<string, { label: string; hint: string }> = {
-  "version": { label: "Версия", hint: "Версия формата конфига." },
-  "server.host": { label: "Хост сервера", hint: "Адрес, на котором слушает сервер." },
-  "server.port": { label: "Порт сервера", hint: "Порт основного сервера." },
-  "server.web-port": { label: "Порт веб-интерфейса", hint: "Порт веб-интерфейса Basalt." },
-  "server.max-loaded-models": { label: "Максимум загруженных моделей", hint: "Сколько моделей сервер держит загруженными одновременно." },
-  "server.health-loading": { label: "Health check при загрузке", hint: "Отвечать на health check во время загрузки модели." },
-  "models[].model": { label: "Файл модели", hint: "Путь к файлу модели." },
-  "models[].alias": { label: "Имя модели", hint: "Имя модели для запросов." },
-  "models[].gpu": { label: "GPU", hint: "GPU-устройства для этой модели." },
-  "models[].gpu-mode": { label: "Режим GPU", hint: "Режим распределения модели по GPU." },
-  "models[].max-running": { label: "Максимум запросов", hint: "Максимум одновременных запросов к модели." },
-  "engine.max-context": { label: "Максимальный контекст", hint: "Максимальный размер контекста." },
-  "engine.kv": { label: "Тип KV-кэша", hint: "Тип KV-кэша, например q8_0." },
-};
-
-const CLI_ONLY_KEYS = new Set(["server.api-key", "server.config"]);
-
-function registryKey(path: string): string {
-  return path.replace(/\[\d+\]/g, "[]");
-}
-
-function isSecretKey(path: string): boolean {
-  const last = path.split(".").pop() ?? path;
-  return /api[-_]?key|token|secret|password/i.test(last);
+function parseIntegerStrict(v: string): number | null {
+  const t = v.trim();
+  if (!/^-?\d+$/.test(t)) return null;
+  const n = Number(t);
+  return Number.isSafeInteger(n) ? n : null;
 }
 
 const DEFAULT_TUNNEL: TunnelSettings = {
@@ -211,11 +199,42 @@ const DEFAULT_TUNNEL: TunnelSettings = {
   ssh_port: 2222,
   remote_spec: "172.19.0.1:8090:127.0.0.1:8080",
   keepalive_secs: 30,
+  restart_delay_secs: 10,
+  restart_max_attempts: 0,
 };
 
 function modelStem(name: string): string {
-  const base = name.replace(/\.gguf$/i, "");
+  const base = name.replace(/\.basalt$/i, "");
   return base.split("/").pop() || base;
+}
+
+function formatLogLine(line: LogLine): string {
+  return `[${line.source}/${line.stream}] ${line.text}`;
+}
+
+function fieldTextValue(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (Array.isArray(value)) return JSON.stringify(value, null, 2);
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "object") return JSON.stringify(value, null, 2);
+  return String(value);
+}
+
+function buildConfigTexts(value: unknown, fields: ReturnType<typeof schemaFields>): Record<string, string> {
+  const texts: Record<string, string> = {};
+  for (const field of fields) {
+    const got = getAtPath(value, field.segments);
+    if (!got.present) continue;
+    if (field.kind === "boolean" || field.kind === "enum" || field.kind === "const" || field.kind === "null") continue;
+    if ((field.kind === "anyOf" || field.kind === "multi") && got.value === null) continue;
+    texts[field.path] = fieldTextValue(got.value);
+  }
+  const covered = new Set(fields.map((f) => f.path));
+  for (const leaf of collectRawLeaves(value, covered)) {
+    if (leaf.type === "boolean" || leaf.type === "null") continue;
+    texts[leaf.path] = fieldTextValue(leaf.value);
+  }
+  return texts;
 }
 
 function normalizeLocalModels(data: unknown): LocalModelInfo[] {
@@ -287,6 +306,18 @@ function App() {
   const [browseError, setBrowseError] = useState<string | null>(null);
   const [downloadStatusText, setDownloadStatusText] = useState<string | null>(null);
 
+  // File picker for multi-file repos (REQ-basalt-016)
+  const [picker, setPicker] = useState<FilePickerState | null>(null);
+  const pickerSeqRef = useRef(0);
+  const downloadButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  // Process logs (REQ-basalt-020)
+  const [logLines, setLogLines] = useState<LogLine[]>([]);
+  const logLastSeqRef = useRef<number | null>(null);
+  const logPollBusyRef = useRef(false);
+  const logContainerRef = useRef<HTMLDivElement>(null);
+  const logAtBottomRef = useRef(true);
+
   // Settings
   const [settings, setSettings] = useState<AppSettings>({});
   const [settingsLoaded, setSettingsLoaded] = useState(false);
@@ -294,6 +325,9 @@ function App() {
   const [tunnel, setTunnel] = useState<TunnelSettings>(DEFAULT_TUNNEL);
   const [sshPortStr, setSshPortStr] = useState<string>(String(DEFAULT_TUNNEL.ssh_port));
   const [keepaliveStr, setKeepaliveStr] = useState<string>(String(DEFAULT_TUNNEL.keepalive_secs));
+  const [restartDelayStr, setRestartDelayStr] = useState<string>(String(DEFAULT_TUNNEL.restart_delay_secs));
+  const [restartMaxStr, setRestartMaxStr] = useState<string>(String(DEFAULT_TUNNEL.restart_max_attempts));
+  const [showApiKey, setShowApiKey] = useState(false);
   const [lastDownloadedFile, setLastDownloadedFile] = useState<string | null>(null);
   const lastDownloadedFileRef = useRef<string | null>(null);
   const [sshHosts, setSshHosts] = useState<SshHost[]>([]);
@@ -327,10 +361,14 @@ function App() {
   const [configLoading, setConfigLoading] = useState(false);
   const [configSaving, setConfigSaving] = useState(false);
   const [configDirty, setConfigDirty] = useState(false);
-  const [configNumStr, setConfigNumStr] = useState<Record<string, string>>({});
+  const [configText, setConfigText] = useState<Record<string, string>>({});
   const [configLeafErrors, setConfigLeafErrors] = useState<Record<string, string>>({});
   const [secretsShown, setSecretsShown] = useState<Record<string, boolean>>({});
+  const [configShowAll, setConfigShowAll] = useState(false);
+  const [configSearch, setConfigSearch] = useState("");
   const configLoadedPathRef = useRef("");
+  const configLoadedRequestRef = useRef("");
+  const configLoadSeqRef = useRef(0);
 
   // Snapshot for dirty check (F-4.3)
   const [settingsSnapshot, setSettingsSnapshot] = useState<{
@@ -338,6 +376,8 @@ function App() {
     tunnel: TunnelSettings;
     sshPortStr: string;
     keepaliveStr: string;
+    restartDelayStr: string;
+    restartMaxStr: string;
   } | null>(null);
 
   const refreshStatuses = useCallback(async () => {
@@ -361,11 +401,15 @@ function App() {
       setTunnel(tunnelVal);
       setSshPortStr(String(tunnelVal.ssh_port));
       setKeepaliveStr(String(tunnelVal.keepalive_secs));
+      setRestartDelayStr(String(tunnelVal.restart_delay_secs));
+      setRestartMaxStr(String(tunnelVal.restart_max_attempts));
       setSettingsSnapshot({
         settings: s,
         tunnel: tunnelVal,
         sshPortStr: String(tunnelVal.ssh_port),
         keepaliveStr: String(tunnelVal.keepalive_secs),
+        restartDelayStr: String(tunnelVal.restart_delay_secs),
+        restartMaxStr: String(tunnelVal.restart_max_attempts),
       });
       setSettingsLoaded(true);
       setSettingsError(null);
@@ -429,8 +473,9 @@ function App() {
     const unlistenTunnelFailed = listen<string>("tunnel-restart-failed", (event) => {
       showEvent(`Туннель не восстановился: ${event.payload}`);
     });
-    const unlistenTunnelRestarting = listen<string>("tunnel-restarting", () => {
-      showEvent("Туннель упал, перезапуск через 10 секунд...");
+    const unlistenTunnelRestarting = listen<{ delay_secs?: number }>("tunnel-restarting", (event) => {
+      const delay = typeof event.payload?.delay_secs === "number" ? event.payload.delay_secs : 10;
+      showEvent(`Туннель упал, перезапуск через ${delay} секунд...`);
     });
     const unlistenConfigCorrupted = listen<string>("config-corrupted", () => {
       showEvent("Файл настроек повреждён, восстановлен из бэкапа");
@@ -504,7 +549,59 @@ function App() {
     }, 250);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings.basalt_path, settings.basalt_config_dir, settings.basalt_extra_args]);
+  }, [
+    settings.basalt_path,
+    settings.basalt_config_dir,
+    settings.basalt_config_file,
+    settings.basalt_api_key,
+    settings.basalt_env_path,
+    settings.basalt_extra_args,
+  ]);
+
+  // Process logs polling (REQ-basalt-020): 1s, accumulate by seq.
+  useEffect(() => {
+    if (tab !== "server") return;
+    let cancelled = false;
+    const poll = async () => {
+      if (logPollBusyRef.current) return;
+      logPollBusyRef.current = true;
+      try {
+        const since = logLastSeqRef.current;
+        const lines = await invoke<LogLine[]>("get_logs", { sinceSeq: since });
+        if (cancelled || !Array.isArray(lines)) return;
+        const fresh = lines.filter(
+          (line) => logLastSeqRef.current === null || line.seq > logLastSeqRef.current,
+        );
+        if (fresh.length === 0) return;
+        const maxSeq = Math.max(...fresh.map((line) => line.seq));
+        logLastSeqRef.current =
+          logLastSeqRef.current === null ? maxSeq : Math.max(logLastSeqRef.current, maxSeq);
+        setLogLines((prev) => {
+          const map = new Map<number, LogLine>();
+          for (const line of prev) map.set(line.seq, line);
+          for (const line of fresh) map.set(line.seq, line);
+          return [...map.values()].sort((a, b) => a.seq - b.seq).slice(-2000);
+        });
+      } catch (error) {
+        console.error("Failed to get logs:", error);
+      } finally {
+        logPollBusyRef.current = false;
+      }
+    };
+    void poll();
+    const interval = setInterval(() => {
+      void poll();
+    }, 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [tab]);
+
+  useEffect(() => {
+    const el = logContainerRef.current;
+    if (el && logAtBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [logLines]);
 
   // Lazy-load SSH hosts when Settings tab mounts (F-3.3)
   const loadSshHosts = useCallback(async () => {
@@ -534,97 +631,143 @@ function App() {
     setTimeout(() => loadSshHosts(), 0);
   };
 
-  // ---------- Basalt config panel (REQ-basalt-010/015) ----------
-  const resolvedConfigPath = configPath || (settings.basalt_config_dir
-    ? `${settings.basalt_config_dir.replace(/[\\/]+$/, "")}/basalt_config.json`
-    : "");
-  // Save is only allowed for the file actually loaded; after a successful read
-  // configPath is the canonical path, so they match.
-  const configPathsMatch = resolvedConfigPath !== "" && resolvedConfigPath === configTarget;
+  // ---------- Basalt config panel (REQ-basalt-010/015/021) ----------
+  const derivedEffectiveConfig = deriveExplicitManualConfig(settings);
+  const effectiveConfigPath =
+    !previewPending && preview ? (preview.effective_config ?? derivedEffectiveConfig) : derivedEffectiveConfig;
+  const resolvedConfigPath = configPath || effectiveConfigPath;
+  // Save is only allowed for the file actually loaded for the current path.
+  const configPathsMatch =
+    configTarget !== "" &&
+    resolvedConfigPath !== "" &&
+    (resolvedConfigPath === configTarget || resolvedConfigPath === configLoadedRequestRef.current);
+
+  const configSchemaFields = useMemo(
+    () => (configValue === null ? [] : schemaFields(configValue)),
+    [configValue],
+  );
+  const configModelError = configValue === null ? null : validateModelsEntries(configValue);
+  const configVersionGot = configValue === null ? { present: false, value: undefined } : getAtPath(configValue, ["version"]);
+  const configVersionMismatch = configVersionGot.present && configVersionGot.value !== 2;
+  const configCoveredPaths = useMemo(() => new Set(configSchemaFields.map((field) => field.path)), [configSchemaFields]);
+  const rawConfigLeaves = useMemo(
+    () => (configValue === null ? [] : collectRawLeaves(configValue, configCoveredPaths)),
+    [configValue, configCoveredPaths],
+  );
 
   const loadConfigFile = useCallback(async (path: string) => {
     if (!path) return;
+    const seq = ++configLoadSeqRef.current;
+    configLoadedPathRef.current = path;
+    configLoadedRequestRef.current = path;
     setConfigLoading(true);
     setConfigError(null);
     try {
       const file = await invoke<BasaltConfigFile>("read_basalt_config", { path });
+      if (seq !== configLoadSeqRef.current) return;
       setConfigTarget(file.path);
-      // Show the canonical path so Save targets exactly the loaded file.
-      setConfigPath(file.path);
-      configLoadedPathRef.current = file.path;
       setConfigValue(file.value);
       setConfigStamp(file.stamp);
       setConfigOriginal(JSON.stringify(file.value));
-      const nums: Record<string, string> = {};
-      for (const leaf of flattenLeaves(file.value)) {
-        if (leaf.type === "number") nums[leaf.path] = String(leaf.value);
-      }
-      setConfigNumStr(nums);
+      setConfigText(buildConfigTexts(file.value, schemaFields(file.value)));
       setConfigLeafErrors({});
       setConfigDirty(false);
       setSecretsShown({});
+      setConfigShowAll(false);
+      setConfigSearch("");
     } catch (error) {
+      if (seq !== configLoadSeqRef.current) return;
       setConfigError(humanError(error, "Не удалось прочитать конфиг"));
       setConfigValue(null);
       setConfigStamp(null);
       setConfigTarget("");
     } finally {
-      setConfigLoading(false);
+      if (seq === configLoadSeqRef.current) setConfigLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (tab !== "settings" || !settingsLoaded) return;
-    const path = configPath || (settings.basalt_config_dir
-      ? `${settings.basalt_config_dir.replace(/[\\/]+$/, "")}/basalt_config.json`
-      : "");
+    const path = resolvedConfigPath;
     if (!path || configLoadedPathRef.current === path) return;
     // Debounce so typing a folder/path does not read a partial path per keystroke.
     const timer = setTimeout(() => {
       if (configLoadedPathRef.current === path) return;
-      configLoadedPathRef.current = path;
       void loadConfigFile(path);
     }, 400);
     return () => clearTimeout(timer);
-  }, [tab, settingsLoaded, settings.basalt_config_dir, configPath, loadConfigFile]);
+  }, [tab, settingsLoaded, resolvedConfigPath, loadConfigFile]);
 
   const pickConfigFile = async () => {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const file = await open({ multiple: false, filters: [{ name: "JSON", extensions: ["json"] }] });
     if (file) {
       setConfigPath(file as string);
-      configLoadedPathRef.current = file as string;
       void loadConfigFile(file as string);
     }
   };
 
-  const updateLeaf = (leaf: ConfigLeaf, raw: unknown) => {
-    const next = setAtPath(configValue, leaf.segments, raw);
+  const applyConfigLeaf = (segments: (string | number)[], pathKey: string, raw: unknown) => {
+    setConfigLeafErrors((prev) => {
+      const copy = { ...prev };
+      delete copy[pathKey];
+      return copy;
+    });
+    const next = setAtPath(configValue, segments, raw);
     setConfigValue(next);
     setConfigDirty(JSON.stringify(next) !== configOriginal);
   };
 
-  const onNumberChange = (leaf: ConfigLeaf, text: string) => {
-    setConfigNumStr((prev) => ({ ...prev, [leaf.path]: text }));
-    const n = Number(text);
-    const bad = text.trim() === "" || !Number.isFinite(n);
+  const setConfigLeafError = (pathKey: string, message: string | null) => {
     setConfigLeafErrors((prev) => {
       const copy = { ...prev };
-      if (bad) copy[leaf.path] = "Укажите число";
-      else delete copy[leaf.path];
+      if (message) copy[pathKey] = message;
+      else delete copy[pathKey];
       return copy;
     });
-    if (!bad) updateLeaf(leaf, n);
+  };
+
+  const onConfigTextChange = (
+    spec: FieldSpec & { segments: (string | number)[] },
+    text: string,
+  ) => {
+    const key = spec.path;
+    const existing = getAtPath(configValue, spec.segments);
+    setConfigText((prev) => ({ ...prev, [key]: text }));
+    const result = parseFieldInput(spec, text, existing);
+    if (result.skip) {
+      setConfigLeafError(key, null);
+      return;
+    }
+    if (!result.ok) {
+      setConfigLeafError(key, result.error ?? "Неверное значение");
+      return;
+    }
+    if (
+      spec.registryPath === "models[].model" &&
+      !existing.present &&
+      (typeof result.value !== "string" || result.value.trim() === "")
+    ) {
+      setConfigLeafError(key, "Укажите файл модели (.basalt)");
+      return;
+    }
+    applyConfigLeaf(spec.segments, key, result.value);
   };
 
   const handleSaveConfig = async () => {
     if (!configPathsMatch || !configStamp || configValue === null) return;
-    if (Object.keys(configLeafErrors).length > 0) return;
+    if (Object.keys(configLeafErrors).length > 0 || configModelError) return;
+    if (configVersionMismatch) {
+      const ok = window.confirm(
+        `Версия конфига ${String(configVersionGot.value)} не совпадает с вендоренной схемой (2). Сохранить?`,
+      );
+      if (!ok) return;
+    }
     setConfigSaving(true);
     setConfigError(null);
     try {
       const stamp = await invoke<ConfigStamp>("write_basalt_config", {
-        path: resolvedConfigPath,
+        path: configTarget,
         value: configValue,
         stamp: configStamp,
       });
@@ -672,12 +815,16 @@ function App() {
       // Same contract as Start Basalt: launch exactly the form values, not the disk copy.
       const port = parseInt(sshPortStr, 10);
       const keepalive = parseInt(keepaliveStr, 10);
+      const delay = parseIntegerStrict(restartDelayStr);
+      const maxAttempts = parseIntegerStrict(restartMaxStr);
       const result = await invoke<string>("start_tunnel", {
         config: {
           tunnel: {
             ...tunnel,
             ssh_port: Number.isFinite(port) ? port : tunnel.ssh_port,
             keepalive_secs: Number.isFinite(keepalive) ? keepalive : tunnel.keepalive_secs,
+            restart_delay_secs: delay !== null ? delay : tunnel.restart_delay_secs,
+            restart_max_attempts: maxAttempts !== null ? maxAttempts : tunnel.restart_max_attempts,
           },
         },
       });
@@ -719,30 +866,68 @@ function App() {
     }
   };
 
-  const handleDownload = async (modelId: string) => {
+  const openFilePicker = async (modelId: string) => {
+    const requestSeq = ++pickerSeqRef.current;
+    setPicker({ modelId, requestSeq, files: [], loading: true, error: null, selected: null });
+    setDownloadStatusText(null);
+    try {
+      const files = await invoke<ModelFile[]>("list_model_files", { modelId });
+      setPicker((prev) =>
+        prev && prev.requestSeq === requestSeq && prev.modelId === modelId
+          ? { ...prev, files: Array.isArray(files) ? files : [], loading: false }
+          : prev,
+      );
+    } catch (error) {
+      setPicker((prev) =>
+        prev && prev.requestSeq === requestSeq && prev.modelId === modelId
+          ? {
+              ...prev,
+              loading: false,
+              error: humanError(error, "Не удалось получить список файлов"),
+            }
+          : prev,
+      );
+    }
+  };
+
+  const closeFilePicker = () => {
+    const modelId = picker?.modelId;
+    setPicker(null);
+    pickerSeqRef.current += 1;
+    if (modelId) {
+      downloadButtonRefs.current[modelId]?.focus();
+    }
+  };
+
+  const selectPickerFile = (rfilename: string) => {
+    setPicker((prev) => (prev ? { ...prev, selected: rfilename } : prev));
+  };
+
+  const handleDownload = async (modelId: string, rfilename: string) => {
     const modelsDir = appliedModelsDir ?? null;
     const run = (overwrite: boolean) =>
-      invoke("download_model", { modelId, modelsDir, overwrite });
+      invoke<string>("download_model", { modelId, rfilename, modelsDir, overwrite });
 
     setBusyDownloadId(modelId);
     setDownloadProgress(null);
     setLastDownloadedFile(null);
     lastDownloadedFileRef.current = null;
-    setDownloadStatusText(`Скачивание ${modelId}...`);
+    setDownloadStatusText(`Скачивание ${rfilename}...`);
     try {
       try {
         await run(false);
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         if (!msg.includes("Файл уже есть")) throw error;
-        if (!window.confirm("Файл уже есть, скачать заново?")) {
+        if (!window.confirm(`${msg}. Скачать заново?`)) {
           setDownloadStatusText("Скачивание отменено, файл не изменён");
           return;
         }
         await run(true);
       }
       // Final download-progress event (percent=100) arrives before invoke resolves; ref holds the real filename.
-      setDownloadStatusText(`Скачано ${lastDownloadedFileRef.current ?? lastDownloadedFile ?? modelId}`);
+      setDownloadStatusText(`Скачано ${lastDownloadedFileRef.current ?? lastDownloadedFile ?? rfilename}`);
+      setPicker((prev) => (prev && prev.modelId === modelId ? null : prev));
       await loadLocalModels(appliedModelsDir ?? undefined);
       // Refresh the catalog so badges reflect the new file.
       setBrowseGroups([]);
@@ -754,6 +939,32 @@ function App() {
       setBusyDownloadId(null);
       // ponytail: keep progress visible on success/error, clear only after next download starts
     }
+  };
+
+  const handleClearLogs = async () => {
+    try {
+      await invoke("clear_logs");
+      setLogLines([]);
+      logAtBottomRef.current = true;
+    } catch (error) {
+      showEvent(humanError(error, "Не удалось очистить логи"));
+    }
+  };
+
+  const handleCopyLogs = async () => {
+    if (logLines.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(logLines.map(formatLogLine).join("\n"));
+      showEvent("Логи скопированы");
+    } catch {
+      showEvent("Не удалось скопировать логи в буфер обмена");
+    }
+  };
+
+  const handleLogScroll = () => {
+    const el = logContainerRef.current;
+    if (!el) return;
+    logAtBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 4;
   };
 
   const handleSelectModel = async (modelId: string) => {
@@ -787,7 +998,9 @@ function App() {
     JSON.stringify(settings) !== JSON.stringify(settingsSnapshot.settings) ||
     JSON.stringify(tunnel) !== JSON.stringify({ ...settingsSnapshot.tunnel, ssh_port: parseInt(settingsSnapshot.sshPortStr, 10) || 0 }) ||
     sshPortStr !== settingsSnapshot.sshPortStr ||
-    keepaliveStr !== settingsSnapshot.keepaliveStr
+    keepaliveStr !== settingsSnapshot.keepaliveStr ||
+    restartDelayStr !== settingsSnapshot.restartDelayStr ||
+    restartMaxStr !== settingsSnapshot.restartMaxStr
   ) : false;
 
   const keepaliveError = !keepaliveStr.trim()
@@ -796,6 +1009,23 @@ function App() {
         const n = parseInt(keepaliveStr, 10);
         return isNaN(n) || n < 0 || n > 3600 ? "Keepalive должен быть от 0 до 3600 секунд" : undefined;
       })();
+
+  const restartDelayError = (() => {
+    if (!restartDelayStr.trim()) return "Укажите задержку перезапуска (1-3600 с)";
+    const n = parseIntegerStrict(restartDelayStr);
+    if (n === null) return "Задержка перезапуска должна быть целым числом";
+    if (n < 1) return "Задержка перезапуска: минимум 1 с";
+    if (n > 3600) return "Задержка перезапуска должна быть не больше 3600 с";
+    return undefined;
+  })();
+
+  const restartMaxError = (() => {
+    if (!restartMaxStr.trim()) return "Укажите максимум попыток (0 = без лимита)";
+    const n = parseIntegerStrict(restartMaxStr);
+    if (n === null) return "Максимум попыток должен быть целым числом";
+    if (n < 0 || n > 1000) return "Максимум попыток должен быть от 0 до 1000";
+    return undefined;
+  })();
 
   const handleSaveSettings = async () => {
     // Validate ssh_port (F-4.5)
@@ -809,7 +1039,17 @@ function App() {
       showEvent(`Не удалось сохранить: ${keepaliveError}`);
       return;
     }
+    if (restartDelayError) {
+      showEvent(`Не удалось сохранить: ${restartDelayError}`);
+      return;
+    }
+    if (restartMaxError) {
+      showEvent(`Не удалось сохранить: ${restartMaxError}`);
+      return;
+    }
     const keepalive = parseInt(keepaliveStr, 10);
+    const restartDelay = parseIntegerStrict(restartDelayStr) ?? tunnel.restart_delay_secs;
+    const restartMax = parseIntegerStrict(restartMaxStr) ?? tunnel.restart_max_attempts;
 
     setBusySave(true);
     try {
@@ -819,6 +1059,9 @@ function App() {
         settings: {
           basalt_path: settings.basalt_path,
           basalt_config_dir: settings.basalt_config_dir,
+          basalt_config_file: settings.basalt_config_file,
+          basalt_api_key: settings.basalt_api_key,
+          basalt_env_path: settings.basalt_env_path,
           basalt_url: settings.basalt_url,
           basalt_extra_args: settings.basalt_extra_args,
           models_dir: settings.models_dir,
@@ -827,18 +1070,30 @@ function App() {
             ssh_port: portNum,
             remote_spec: tunnel.remote_spec,
             keepalive_secs: keepalive,
+            restart_delay_secs: restartDelay,
+            restart_max_attempts: restartMax,
           },
         },
       });
       // Update snapshot after successful save
-      const newTunnel = { ...tunnel, ssh_port: portNum, keepalive_secs: keepalive };
+      const newTunnel = {
+        ...tunnel,
+        ssh_port: portNum,
+        keepalive_secs: keepalive,
+        restart_delay_secs: restartDelay,
+        restart_max_attempts: restartMax,
+      };
       setTunnel(newTunnel);
       setKeepaliveStr(String(keepalive));
+      setRestartDelayStr(String(restartDelay));
+      setRestartMaxStr(String(restartMax));
       setSettingsSnapshot({
         settings: { ...settings },
         tunnel: newTunnel,
         sshPortStr: String(portNum),
         keepaliveStr: String(keepalive),
+        restartDelayStr: String(restartDelay),
+        restartMaxStr: String(restartMax),
       });
       showEvent("Настройки сохранены");
       // The applied dir effect reloads Models only when the saved dir changed.
@@ -862,6 +1117,7 @@ function App() {
     }
   };
 
+  const isWindowsHost = typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
   const basaltRunning = basaltStatus.status === "online" || basaltStatus.status === "offline" || basaltStatus.status === "external";
   const basaltOnline = basaltStatus.status === "online";
   const basaltExternal = basaltStatus.status === "external";
@@ -907,6 +1163,261 @@ function App() {
         document.getElementById(`tab-${nextTab}`)?.focus();
       });
     }
+  };
+
+  const textareaClass =
+    "min-w-0 w-full rounded-md border border-edge bg-card px-3 py-2 text-sm text-ink font-mono placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-accent focus:ring-offset-2 focus:ring-offset-page";
+
+  const renderSchemaRow = (field: SchemaField, got: { present: boolean; value: unknown }) => {
+    const key = field.path;
+    const secret = isSecretKey(key);
+    const shown = !!secretsShown[key];
+    const error = configLeafErrors[key];
+    const label = field.label;
+    const ariaLabel = `${label} (${field.path})`;
+    const textValue = configText[key] ?? (got.present ? fieldTextValue(got.value) : "");
+    const setValue = (raw: unknown) => applyConfigLeaf(field.segments, key, raw);
+    const onText = (value: string) => onConfigTextChange(field, value);
+    const cliOnly = CLI_ONLY_KEYS.has(field.registryPath);
+
+    let control: React.ReactNode;
+    if (field.kind === "boolean") {
+      control = (
+        <label className="flex items-center gap-2 text-sm text-ink">
+          <input
+            type="checkbox"
+            className="h-4 w-4"
+            aria-label={ariaLabel}
+            checked={got.present ? Boolean(got.value) : false}
+            onChange={(e) => setValue(e.target.checked)}
+          />
+          {got.present ? (got.value ? "Включено" : "Выключено") : "не задано"}
+        </label>
+      );
+    } else if (field.kind === "const") {
+      control = got.present ? (
+        <Input type="text" aria-label={ariaLabel} value={String(got.value)} readOnly disabled />
+      ) : (
+        <Button variant="secondary" size="sm" onClick={() => setValue(field.constValue)}>
+          Задать {String(field.constValue)}
+        </Button>
+      );
+    } else if (field.kind === "enum") {
+      const enumValues = field.enumValues ?? [];
+      const idx = got.present ? enumValues.findIndex((ev) => ev === got.value) : -1;
+      const options = enumValues.map((ev, i) => ({
+        value: String(i),
+        label: typeof ev === "string" ? ev : String(ev),
+      }));
+      control = (
+        <Listbox
+          value={idx >= 0 ? String(idx) : ""}
+          options={options}
+          onChange={(v) => {
+            const i = Number(v);
+            if (Number.isInteger(i) && i >= 0 && i < enumValues.length) setValue(enumValues[i]);
+          }}
+          placeholder="не задано"
+          ariaLabel={ariaLabel}
+        />
+      );
+    } else if (field.kind === "anyOf" && got.present && Array.isArray(got.value)) {
+      control = (
+        <>
+          <textarea
+            className={textareaClass}
+            rows={3}
+            aria-label={ariaLabel}
+            aria-invalid={error ? "true" : "false"}
+            value={textValue}
+            onChange={(e) => onText(e.target.value)}
+            placeholder="[]"
+          />
+          {error && <p className="text-sm text-error" role="alert">{error}</p>}
+        </>
+      );
+    } else if (field.kind === "array") {
+      control = (
+        <>
+          <textarea
+            className={textareaClass}
+            rows={3}
+            aria-label={ariaLabel}
+            aria-invalid={error ? "true" : "false"}
+            value={textValue}
+            onChange={(e) => onText(e.target.value)}
+            placeholder="[]"
+          />
+          {error && <p className="text-sm text-error" role="alert">{error}</p>}
+        </>
+      );
+    } else if (field.kind === "null" || (field.kind === "multi" && got.present && got.value === null)) {
+      control = <Input type="text" aria-label={ariaLabel} value="null" readOnly disabled />;
+    } else if (field.kind === "number" || field.kind === "integer") {
+      control = (
+        <Input
+          type="number"
+          aria-label={ariaLabel}
+          value={textValue}
+          onChange={(e) => onText(e.target.value)}
+          error={error}
+        />
+      );
+    } else if (field.kind === "string" || field.kind === "multi" || field.kind === "anyOf") {
+      control = (
+        <Input
+          type="text"
+          aria-label={ariaLabel}
+          value={secret && !shown ? maskSecret(textValue) : textValue}
+          readOnly={secret && !shown}
+          onChange={(e) => onText(e.target.value)}
+          error={error}
+        />
+      );
+    } else {
+      control = <Input type="text" aria-label={ariaLabel} value={textValue} readOnly disabled />;
+    }
+
+    return (
+      <div key={key} className="flex flex-col gap-1 rounded-md border border-edge p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-medium text-ink">{label}</span>
+          <span className="text-xs font-mono text-muted break-all">{field.path}</span>
+          {!got.present && <span className="text-xs text-muted">не задано</span>}
+          {cliOnly && (
+            <span className="text-xs text-warning">только CLI, в файле не работает</span>
+          )}
+          {secret && (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-pressed={shown}
+              aria-label={shown ? `Скрыть ${label}` : `Показать ${label}`}
+              onClick={() => setSecretsShown((prev) => ({ ...prev, [key]: !shown }))}
+            >
+              {shown ? "Скрыть" : "Показать"}
+            </Button>
+          )}
+        </div>
+        <p className="text-xs text-muted break-words">{field.hint}</p>
+        {!field.hasDescription && field.hint !== field.description && (
+          <p className="text-xs text-muted break-words">{field.description}</p>
+        )}
+        {cliOnly && (
+          <p className="text-xs text-warning">Basalt отвергнет неизвестный ключ в файле.</p>
+        )}
+        {control}
+      </div>
+    );
+  };
+
+  const renderRawRow = (leaf: ConfigLeaf) => {
+    const key = leaf.path;
+    const cliOnly = CLI_ONLY_KEYS.has(registryKey(key));
+    const secret = isSecretKey(key);
+    const shown = !!secretsShown[key];
+    const error = configLeafErrors[key];
+    const ariaLabel = key;
+    const textValue = configText[key] ?? fieldTextValue(leaf.value);
+    const spec: FieldSpec & { segments: (string | number)[] } = {
+      path: key,
+      registryPath: key,
+      kind:
+        leaf.type === "array"
+          ? "array"
+          : leaf.type === "number"
+            ? "number"
+            : leaf.type === "boolean"
+              ? "boolean"
+              : leaf.type === "null"
+                ? "null"
+                : "string",
+      segments: leaf.segments,
+    };
+    const setValue = (raw: unknown) => applyConfigLeaf(leaf.segments, key, raw);
+    const onText = (value: string) => onConfigTextChange(spec, value);
+
+    let control: React.ReactNode;
+    if (leaf.type === "boolean") {
+      control = (
+        <label className="flex items-center gap-2 text-sm text-ink">
+          <input
+            type="checkbox"
+            className="h-4 w-4"
+            aria-label={ariaLabel}
+            checked={Boolean(leaf.value)}
+            onChange={(e) => setValue(e.target.checked)}
+          />
+          {leaf.value ? "Включено" : "Выключено"}
+        </label>
+      );
+    } else if (leaf.type === "null") {
+      control = <Input type="text" aria-label={ariaLabel} value="null" readOnly disabled />;
+    } else if (leaf.type === "array") {
+      control = (
+        <>
+          <textarea
+            className={textareaClass}
+            rows={3}
+            aria-label={ariaLabel}
+            aria-invalid={error ? "true" : "false"}
+            value={textValue}
+            onChange={(e) => onText(e.target.value)}
+          />
+          {error && <p className="text-sm text-error" role="alert">{error}</p>}
+        </>
+      );
+    } else if (leaf.type === "number") {
+      control = (
+        <Input
+          type="number"
+          aria-label={ariaLabel}
+          value={textValue}
+          onChange={(e) => onText(e.target.value)}
+          error={error}
+        />
+      );
+    } else {
+      control = (
+        <Input
+          type="text"
+          aria-label={ariaLabel}
+          value={secret && !shown ? maskSecret(textValue) : textValue}
+          readOnly={secret && !shown}
+          onChange={(e) => onText(e.target.value)}
+          error={error}
+        />
+      );
+    }
+
+    return (
+      <div key={`raw:${key}`} className="flex flex-col gap-1 rounded-md border border-edge p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-medium text-ink font-mono break-all">{key}</span>
+          {cliOnly && <span className="text-xs text-warning">только CLI, в файле не работает</span>}
+          {secret && (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-pressed={shown}
+              aria-label={shown ? `Скрыть ${key}` : `Показать ${key}`}
+              onClick={() => setSecretsShown((prev) => ({ ...prev, [key]: !shown }))}
+            >
+              {shown ? "Скрыть" : "Показать"}
+            </Button>
+          )}
+        </div>
+        <p className="text-xs text-muted">
+          {cliOnly
+            ? "Ключ только для CLI, в файле не работает."
+            : "Ключ отсутствует в вендоренной схеме; сохраняется как есть."}
+        </p>
+        {cliOnly && (
+          <p className="text-xs text-warning">Basalt отвергнет неизвестный ключ в файле.</p>
+        )}
+        {control}
+      </div>
+    );
   };
 
   return (
@@ -1003,7 +1514,15 @@ function App() {
                   <span className="font-medium">Выбранная модель: </span>
                   <span className="font-mono">{modelStem(selectedModel)}</span>
                   <p className="text-muted text-xs mt-1">
-                    Модель не передаётся автоматически. Добавьте <code className="font-mono">--model {modelStem(selectedModel)}</code> в дополнительные аргументы запуска в Настройках.
+                    {effectiveConfigPath ? (
+                      <>
+                        Модели задаются в конфиге Basalt: <span className="font-mono break-all">{effectiveConfigPath}</span>
+                      </>
+                    ) : (
+                      <>
+                        Модель не передаётся автоматически. Добавьте <code className="font-mono">--model {modelStem(selectedModel)}</code> в дополнительные аргументы запуска в Настройках.
+                      </>
+                    )}
                   </p>
                 </div>
               )}
@@ -1027,10 +1546,18 @@ function App() {
               ) : (
                 <Button
                   onClick={runBasaltStart}
-                  disabled={busyBasaltStart || !settingsLoaded || previewPending}
+                  disabled={busyBasaltStart || !settingsLoaded || previewPending || !preview || !!previewError}
                   className="w-full h-12 text-base"
                   aria-busy={busyBasaltStart}
-                  aria-describedby={!settingsLoaded ? "start-loading-hint" : previewPending ? "start-preview-hint" : undefined}
+                  aria-describedby={
+                    !settingsLoaded
+                      ? "start-loading-hint"
+                      : previewPending
+                        ? "start-preview-hint"
+                        : previewError
+                          ? "start-preview-error"
+                          : undefined
+                  }
                 >
                   {busyBasaltStart ? (
                     <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
@@ -1046,6 +1573,11 @@ function App() {
               {settingsLoaded && previewPending && (
                 <p id="start-preview-hint" className="text-sm text-muted">
                   Дождитесь обновления предпросмотра: запуск с устаревшей командой невозможен.
+                </p>
+              )}
+              {settingsLoaded && !previewPending && previewError && (
+                <p id="start-preview-error" className="text-sm text-error" role="alert">
+                  {previewError}
                 </p>
               )}
               {basaltExternal && (
@@ -1114,6 +1646,52 @@ function App() {
               )}
             </section>
 
+            {/* Process logs (REQ-basalt-020) */}
+            <section
+              role="region"
+              aria-label="Лог процессов"
+              aria-live="off"
+              className="rounded-lg border border-edge bg-card p-4 flex flex-col gap-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-medium">Логи</h2>
+                <div className="flex gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    aria-label="Копировать логи"
+                    disabled={logLines.length === 0}
+                    onClick={handleCopyLogs}
+                  >
+                    Копировать
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    aria-label="Очистить логи"
+                    disabled={logLines.length === 0}
+                    onClick={handleClearLogs}
+                  >
+                    Очистить
+                  </Button>
+                </div>
+              </div>
+              <div
+                ref={logContainerRef}
+                onScroll={handleLogScroll}
+                tabIndex={0}
+                className="rounded-md border border-edge bg-sunken p-2 max-h-64 overflow-auto font-mono text-xs whitespace-pre-wrap break-all"
+              >
+                {logLines.length === 0 ? (
+                  <p className="text-muted">Логов пока нет</p>
+                ) : (
+                  logLines.map((line) => (
+                    <div key={line.seq}>{formatLogLine(line)}</div>
+                  ))
+                )}
+              </div>
+            </section>
+
             {/* Summary footer (F-2.5) */}
             <footer className="rounded-md border border-edge bg-sunken px-3 py-2 text-xs font-mono text-muted">
               <span>Basalt: {basaltExternal ? "внешний" : basaltRunning ? (basaltOnline ? "онлайн" : "не отвечает") : "остановлен"}</span>
@@ -1148,8 +1726,8 @@ function App() {
               {localModels.length === 0 ? (
                 <div className="rounded-md border border-edge bg-sunken p-4 text-center">
                   <p className="text-sm text-muted">
-                    Скачанных моделей нет. Положите .gguf сюда:{" "}
-                    <span className="font-mono break-all">{modelsDirInfo?.path ?? "папка загрузок/basalt-models"}</span>
+                    Скачанных моделей нет. Положите .basalt сюда:{" "}
+                    <span className="font-mono break-all">{modelsDirInfo?.path ?? "папка загрузок/basalt-models"}</span>. Примечание: старые .gguf игнорируются, Basalt использует .basalt.
                   </p>
                 </div>
               ) : (
@@ -1247,7 +1825,19 @@ function App() {
                   {searchResults.length > 0 ? `Найдено: ${searchResults.length}` : "Ничего не найдено"}
                 </p>
                 {searchResults.map((model) => (
-                  <ModelRow key={model.id} model={model} onDownload={handleDownload} busyId={busyDownloadId} />
+                  <ModelRow
+                    key={model.id}
+                    model={model}
+                    onPick={openFilePicker}
+                    picker={picker && picker.modelId === model.id ? picker : null}
+                    onSelectFile={selectPickerFile}
+                    onDownloadPicked={handleDownload}
+                    onClosePicker={closeFilePicker}
+                    busyId={busyDownloadId}
+                    setDownloadButtonRef={(el) => {
+                      downloadButtonRefs.current[model.id] = el;
+                    }}
+                  />
                 ))}
               </div>
             ) : browseError ? (
@@ -1291,7 +1881,20 @@ function App() {
                     {expandedGroup === group.family && (
                       <div className="border-t border-edge flex flex-col gap-1.5 p-2">
                         {group.models.map((model) => (
-                          <ModelRow key={model.id} model={model} onDownload={handleDownload} busyId={busyDownloadId} compact />
+                          <ModelRow
+                            key={model.id}
+                            model={model}
+                            onPick={openFilePicker}
+                            picker={picker && picker.modelId === model.id ? picker : null}
+                            onSelectFile={selectPickerFile}
+                            onDownloadPicked={handleDownload}
+                            onClosePicker={closeFilePicker}
+                            busyId={busyDownloadId}
+                            compact
+                            setDownloadButtonRef={(el) => {
+                              downloadButtonRefs.current[model.id] = el;
+                            }}
+                          />
                         ))}
                       </div>
                     )}
@@ -1400,8 +2003,122 @@ function App() {
                   </div>
                   <div className="flex flex-col gap-1">
                     <div className="flex items-center gap-1">
+                      <span className="text-sm text-muted">Файл конфига Basalt (--config)</span>
+                      <Tooltip content="Путь к basalt_config.json, который передаётся как --config. Пусто: берётся ручной --config из аргументов или basalt_config.json в папке конфига.">
+                        <Button variant="ghost" size="icon" aria-label="Подсказка: файл конфига Basalt" className="h-6 w-6">
+                          <Info className="h-3 w-3" aria-hidden="true" />
+                        </Button>
+                      </Tooltip>
+                    </div>
+                    <div className="flex gap-2">
+                      <Input
+                        type="text"
+                        aria-label="Файл конфига Basalt (--config)"
+                        value={settings.basalt_config_file || ""}
+                        onChange={(e) => {
+                          setSettings({ ...settings, basalt_config_file: e.target.value });
+                          setConfigPath("");
+                          configLoadedPathRef.current = "";
+                        }}
+                        placeholder="C:\\path\\to\\basalt_config.json"
+                        disabled={!settingsLoaded}
+                        className="flex-1"
+                      />
+                      <Button
+                        variant="secondary"
+                        size="icon"
+                        aria-label="Выбрать файл конфига Basalt"
+                        disabled={!settingsLoaded}
+                        onClick={async () => {
+                          const { open } = await import("@tauri-apps/plugin-dialog");
+                          const file = await open({ multiple: false, filters: [{ name: "JSON", extensions: ["json"] }] });
+                          if (file) {
+                            setSettings({ ...settings, basalt_config_file: file as string });
+                            setConfigPath("");
+                            configLoadedPathRef.current = "";
+                          }
+                        }}
+                      >
+                        <FolderOpen className="h-4 w-4" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <div className="flex items-center gap-1">
+                      <span className="text-sm text-muted">API-ключ Basalt</span>
+                      <Tooltip content="При заполненном поле ключ передаётся через временный файл --api-key-file и не попадает в аргументы, предпросмотр и логи. Ручные --api-key в аргументах игнорируются.">
+                        <Button variant="ghost" size="icon" aria-label="Подсказка: API-ключ Basalt" className="h-6 w-6">
+                          <Info className="h-3 w-3" aria-hidden="true" />
+                        </Button>
+                      </Tooltip>
+                    </div>
+                    <div className="flex gap-2">
+                      <Input
+                        type={showApiKey ? "text" : "password"}
+                        aria-label="API-ключ Basalt"
+                        value={settings.basalt_api_key || ""}
+                        onChange={(e) => setSettings({ ...settings, basalt_api_key: e.target.value })}
+                        placeholder="sk-..."
+                        autoComplete="off"
+                        disabled={!settingsLoaded}
+                        className="flex-1"
+                      />
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        aria-pressed={showApiKey}
+                        aria-label={showApiKey ? "Скрыть API-ключ" : "Показать API-ключ"}
+                        disabled={!settingsLoaded}
+                        onClick={() => setShowApiKey((v) => !v)}
+                      >
+                        {showApiKey ? "Скрыть" : "Показать"}
+                      </Button>
+                    </div>
+                    <p className="text-xs text-muted">
+                      Ключ передаётся только через файл --api-key-file, значение не попадает в argv.
+                    </p>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <div className="flex items-center gap-1">
+                      <span className="text-sm text-muted">PATH-префикс для запуска (basalt_env_path)</span>
+                      <Tooltip content="Каталоги добавляются в начало PATH при запуске и перезапуске. Несколько путей разделяйте разделителем ОС.">
+                        <Button variant="ghost" size="icon" aria-label="Подсказка: PATH-префикс" className="h-6 w-6">
+                          <Info className="h-3 w-3" aria-hidden="true" />
+                        </Button>
+                      </Tooltip>
+                    </div>
+                    <div className="flex gap-2">
+                      <Input
+                        type="text"
+                        aria-label="PATH-префикс для запуска"
+                        value={settings.basalt_env_path || ""}
+                        onChange={(e) => setSettings({ ...settings, basalt_env_path: e.target.value })}
+                        placeholder={isWindowsHost ? "C:\\venv\\nvidia\\cu13\\bin\\x86_64" : "/opt/venv/bin"}
+                        disabled={!settingsLoaded}
+                        className="flex-1"
+                      />
+                      <Button
+                        variant="secondary"
+                        size="icon"
+                        aria-label="Выбрать папку для PATH-префикса"
+                        disabled={!settingsLoaded}
+                        onClick={async () => {
+                          const { open } = await import("@tauri-apps/plugin-dialog");
+                          const dir = await open({ directory: true });
+                          if (dir) setSettings({ ...settings, basalt_env_path: dir as string });
+                        }}
+                      >
+                        <FolderOpen className="h-4 w-4" aria-hidden="true" />
+                      </Button>
+                    </div>
+                    <p className="text-xs text-muted">
+                      Разделитель путей: {isWindowsHost ? ";" : ":"}. Пример: {isWindowsHost ? "C:\\venv\\nvidia\\cu13\\bin\\x86_64" : "/opt/venv/bin"}.
+                    </p>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <div className="flex items-center gap-1">
                       <span className="text-sm text-muted">Папка моделей</span>
-                      <Tooltip content="Куда качать и где искать .gguf. Пусто = папка загрузок/basalt-models. Basalt должен искать модели в этой папке.">
+                      <Tooltip content="Куда качать и где искать .basalt. Пусто = папка загрузок/basalt-models. Basalt должен искать модели в этой папке.">
                         <Button variant="ghost" size="icon" aria-label="Подсказка: папка моделей" className="h-6 w-6">
                           <Info className="h-3 w-3" aria-hidden="true" />
                         </Button>
@@ -1485,8 +2202,21 @@ function App() {
                         Кавычки не закрыты: параметры разобраны без учёта кавычек
                       </p>
                     )}
+                    {preview?.ignored_manual_flags?.some((f) => f.startsWith("--api-key")) && (
+                      <p className="text-sm text-warning" role="status">
+                        Ручной ключ в аргументах игнорируется, используется поле
+                      </p>
+                    )}
+                    {preview?.ignored_manual_flags?.includes("--config") && (
+                      <p className="text-sm text-warning" role="status">
+                        Ручной --config игнорируется, используется effective config
+                      </p>
+                    )}
+                    {preview?.redacted && (
+                      <p className="text-xs text-muted">Значение ключа в аргументах заменено на [REDACTED].</p>
+                    )}
                     <p className="text-xs text-muted">
-                      Путь конфига не передаётся как --config: он используется только как рабочая директория.
+                      Эффективный конфиг передаётся как --config; при нём --model и --alias отклоняются.
                     </p>
                     {preview && !preview.dir && <p className="text-xs text-muted">cwd наследуется.</p>}
                     {preview?.dir && !isAbsolutePath(preview.exe) && (
@@ -1501,7 +2231,7 @@ function App() {
                   <h2 className="font-medium">Конфиг Basalt</h2>
                   <div className="flex flex-col gap-1">
                     <span className="text-sm text-muted">Файл конфига</span>
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-2">
                       <Input
                         type="text"
                         aria-label="Файл конфига Basalt"
@@ -1542,77 +2272,85 @@ function App() {
                   ) : configValue !== null ? (
                     <>
                       {configDirty && <p className="text-sm text-muted" role="status">Есть несохранённые изменения</p>}
-                      <div className="flex flex-col gap-2">
-                        {flattenLeaves(configValue).map((leaf) => {
-                          const reg = CONFIG_REGISTRY[registryKey(leaf.path)];
-                          const cliOnly = CLI_ONLY_KEYS.has(registryKey(leaf.path));
-                          const secret = isSecretKey(leaf.path);
-                          const shown = !!secretsShown[leaf.path];
-                          const label = reg?.label ?? leaf.path;
-                          return (
-                            <div key={leaf.path} className="flex flex-col gap-1">
-                              <div className="flex items-center gap-1">
-                                <span className="text-sm text-muted">{label}</span>
-                                {(reg || cliOnly) && (
-                                  <Tooltip content={reg ? reg.hint : "Ключ только для CLI."}>
-                                    <Button variant="ghost" size="icon" aria-label={`Подсказка: ${label}`} className="h-6 w-6">
-                                      <Info className="h-3 w-3" aria-hidden="true" />
-                                    </Button>
-                                  </Tooltip>
-                                )}
-                                {cliOnly && <span className="text-xs text-muted">(только CLI)</span>}
-                                {secret && (
-                                  <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    aria-pressed={shown}
-                                    onClick={() => setSecretsShown({ ...secretsShown, [leaf.path]: !shown })}
-                                  >
-                                    {shown ? "Скрыть" : "Показать"}
-                                  </Button>
-                                )}
-                              </div>
-                              {leaf.type === "boolean" ? (
-                                <label className="flex items-center gap-2 text-sm text-ink">
-                                  <input
-                                    type="checkbox"
-                                    className="h-4 w-4"
-                                    aria-label={`${label} (${leaf.path})`}
-                                    checked={Boolean(leaf.value)}
-                                    onChange={(e) => updateLeaf(leaf, e.target.checked)}
-                                  />
-                                  {leaf.value ? "Включено" : "Выключено"}
-                                </label>
-                              ) : leaf.type === "number" ? (
-                                <Input
-                                  type="number"
-                                  aria-label={`${label} (${leaf.path})`}
-                                  value={configNumStr[leaf.path] ?? String(leaf.value)}
-                                  onChange={(e) => onNumberChange(leaf, e.target.value)}
-                                  error={configLeafErrors[leaf.path]}
-                                />
-                              ) : leaf.type === "null" ? (
-                                <Input type="text" aria-label={`${label} (${leaf.path})`} value="null" readOnly disabled />
-                              ) : (
-                                <Input
-                                  type="text"
-                                  aria-label={`${label} (${leaf.path})`}
-                                  value={secret && !shown ? maskSecret(String(leaf.value)) : String(leaf.value)}
-                                  readOnly={secret && !shown}
-                                  onChange={(e) => updateLeaf(leaf, e.target.value)}
-                                />
+                      {configVersionMismatch && (
+                        <p className="text-sm text-warning" role="alert">
+                          Версия конфига {String(configVersionGot.value)} не совпадает с вендоренной схемой (2). Сохранение потребует подтверждения.
+                        </p>
+                      )}
+                      {configModelError && (
+                        <p className="text-sm text-error" role="alert">{configModelError}</p>
+                      )}
+                      <Input
+                        type="text"
+                        aria-label="Поиск по ключам конфига"
+                        placeholder="Поиск по ключам и описанию"
+                        value={configSearch}
+                        onChange={(e) => setConfigSearch(e.target.value)}
+                      />
+                      {(() => {
+                        const query = configSearch.trim().toLowerCase();
+                        const schemaRows = configSchemaFields.map((field) => ({
+                          field,
+                          got: getAtPath(configValue, field.segments),
+                        }));
+                        const visibleSchema = schemaRows.filter(({ field, got }) => {
+                          if (query) {
+                            return `${field.path} ${field.label} ${field.hint}`.toLowerCase().includes(query);
+                          }
+                          return configShowAll || got.present;
+                        });
+                        const hiddenCount = schemaRows.filter(({ got }) => !got.present).length;
+                        const visibleRaw = rawConfigLeaves.filter(
+                          (leaf) => !query || leaf.path.toLowerCase().includes(query),
+                        );
+                        return (
+                          <>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs text-muted">
+                                Ключей схемы: {configSchemaFields.length}, показано: {visibleSchema.length + visibleRaw.length}
+                              </span>
+                              {!query && hiddenCount > 0 && !configShowAll && (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => setConfigShowAll(true)}
+                                >
+                                  Показать все ({configSchemaFields.length})
+                                </Button>
+                              )}
+                              {configShowAll && !query && (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => setConfigShowAll(false)}
+                                >
+                                  Скрыть пустые
+                                </Button>
                               )}
                             </div>
-                          );
-                        })}
-                      </div>
-                      {Object.keys(configLeafErrors).length > 0 && (
-                        <p className="text-sm text-error" role="alert">Исправьте числа перед сохранением.</p>
+                            {visibleSchema.length === 0 && visibleRaw.length === 0 ? (
+                              <p className="text-sm text-muted">Ничего не найдено.</p>
+                            ) : (
+                              <div className="flex flex-col gap-2">
+                                {visibleSchema.map(({ field, got }) => renderSchemaRow(field, got))}
+                                {visibleRaw.map((leaf) => renderRawRow(leaf))}
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
+                      {(Object.keys(configLeafErrors).length > 0 || configModelError) && (
+                        <p className="text-sm text-error" role="alert">Исправьте ошибки в полях перед сохранением.</p>
                       )}
                       <Button
                         variant="secondary"
                         onClick={handleSaveConfig}
-                        disabled={configSaving || !configPathsMatch || Object.keys(configLeafErrors).length > 0}
+                        disabled={
+                          configSaving ||
+                          !configPathsMatch ||
+                          Object.keys(configLeafErrors).length > 0 ||
+                          !!configModelError
+                        }
                         aria-busy={configSaving}
                       >
                         {configSaving ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : null}
@@ -1624,7 +2362,10 @@ function App() {
                         </p>
                       )}
                       <p className="text-xs text-muted">
-                        Файл будет переформатирован: порядок ключей и отступы могут измениться. Если Basalt запущен, изменения применятся после перезапуска; сервер может перезаписать файл. Менеджер не передаёт --config; файл применится, только если сборка Basalt читает его сама.
+                        Файл будет переформатирован: порядок ключей и отступы могут измениться. Если Basalt запущен, изменения применятся после перезапуска; сервер может перезаписать файл. Эффективный конфиг передаётся как --config.
+                      </p>
+                      <p className="text-xs text-muted">
+                        Строгий JSON: комментарии // не поддерживаются и будут потеряны при сохранении.
                       </p>
                     </>
                   ) : (
@@ -1719,6 +2460,52 @@ function App() {
                       error={keepaliveError}
                     />
                   </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-start">
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center gap-1">
+                        <span className="text-sm text-muted">Задержка перезапуска (с)</span>
+                        <Tooltip content="Фиксированная пауза между перезапусками ssh. Диапазон 1-3600 секунд.">
+                          <Button variant="ghost" size="icon" aria-label="Подсказка: задержка перезапуска" className="h-6 w-6">
+                            <Info className="h-3 w-3" aria-hidden="true" />
+                          </Button>
+                        </Tooltip>
+                      </div>
+                      <Input
+                        type="number"
+                        id="restart-delay-input"
+                        aria-label="Задержка перезапуска (с)"
+                        min={1}
+                        max={3600}
+                        value={restartDelayStr}
+                        onChange={(e) => setRestartDelayStr(e.target.value)}
+                        placeholder="10"
+                        disabled={!settingsLoaded}
+                        error={restartDelayError}
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center gap-1">
+                        <span className="text-sm text-muted">Максимум попыток (0 = без лимита)</span>
+                        <Tooltip content="Сколько последовательных коротких сессий ssh допускается до остановки. 0 = без лимита. Диапазон 0-1000.">
+                          <Button variant="ghost" size="icon" aria-label="Подсказка: максимум попыток" className="h-6 w-6">
+                            <Info className="h-3 w-3" aria-hidden="true" />
+                          </Button>
+                        </Tooltip>
+                      </div>
+                      <Input
+                        type="number"
+                        id="restart-max-input"
+                        aria-label="Максимум попыток (0 = без лимита)"
+                        min={0}
+                        max={1000}
+                        value={restartMaxStr}
+                        onChange={(e) => setRestartMaxStr(e.target.value)}
+                        placeholder="0"
+                        disabled={!settingsLoaded}
+                        error={restartMaxError}
+                      />
+                    </div>
+                  </div>
                 </section>
               </>
             )}
@@ -1755,57 +2542,223 @@ function App() {
   );
 }
 
-function ModelRow({ model, onDownload, busyId, compact }: {
+function ModelRow({
+  model,
+  onPick,
+  picker,
+  onSelectFile,
+  onDownloadPicked,
+  onClosePicker,
+  busyId,
+  compact,
+  setDownloadButtonRef,
+}: {
   model: ModelInfo;
-  onDownload: (id: string) => void;
+  onPick: (id: string) => void;
+  picker?: FilePickerState | null;
+  onSelectFile: (rfilename: string) => void;
+  onDownloadPicked: (modelId: string, rfilename: string) => void;
+  onClosePicker: () => void;
   busyId?: string | null;
   compact?: boolean;
+  setDownloadButtonRef: (el: HTMLButtonElement | null) => void;
 }) {
   const isBusy = busyId === model.id;
   return (
-    <div className={`flex items-center justify-between gap-2 ${compact ? "px-2" : ""} rounded-md border border-edge bg-sunken ${compact ? "p-2" : "p-3"}`}>
-      <div className="flex-1 min-w-0">
-        <p className="text-sm font-medium truncate">{model.id}</p>
-        <p className="text-xs text-muted">
-          {model.downloads.toLocaleString()} загрузок
-          {typeof model.likes === "number" && model.likes > 0 ? ` · ${model.likes.toLocaleString()} лайков` : ""}
-        </p>
-      </div>
-      {model.downloaded && (
-        <Tooltip
-          content={
-            <span>
-              {model.local_file ? `Локальный файл: ${model.local_file}. ` : ""}
-              {model.exact_match
-                ? "Файл найден в папке моделей."
-                : "Совпадение по семейству: локально может лежать другой вариант (quant)."}
-            </span>
-          }
-        >
-          <Badge
-            variant="success"
-            tabIndex={0}
-            role="note"
-            aria-label={`${model.exact_match ? "Скачано" : "Есть в семействе"}: ${model.local_file ?? ""}`}
+    <div className="flex flex-col gap-2">
+      <div className={`flex items-center justify-between gap-2 ${compact ? "px-2" : ""} rounded-md border border-edge bg-sunken ${compact ? "p-2" : "p-3"}`}>
+        <div className="flex-1 min-w-0">
+          <p className="text-sm font-medium truncate">{model.id}</p>
+          <p className="text-xs text-muted">
+            {model.downloads.toLocaleString()} загрузок
+            {typeof model.likes === "number" && model.likes > 0 ? ` · ${model.likes.toLocaleString()} лайков` : ""}
+          </p>
+        </div>
+        {model.downloaded && (
+          <Tooltip
+            content={
+              <span>
+                {model.local_file ? `Локальный файл: ${model.local_file}. ` : ""}
+                {model.exact_match
+                  ? "Файл найден в папке моделей."
+                  : "Совпадение по семейству: локально может лежать другой вариант (quant)."}
+              </span>
+            }
           >
-            {model.exact_match ? "Скачано" : "Есть в семействе"}
-          </Badge>
-        </Tooltip>
-      )}
-      <Button
-        size="sm"
-        variant="secondary"
-        onClick={() => onDownload(model.id)}
-        disabled={isBusy}
-        aria-label={`Скачать ${model.id}`}
-        aria-busy={isBusy}
-      >
-        {isBusy ? (
-          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-        ) : (
-          <Download className="h-4 w-4" aria-hidden="true" />
+            <Badge
+              variant="success"
+              tabIndex={0}
+              role="note"
+              aria-label={`${model.exact_match ? "Скачано" : "Есть в семействе"}: ${model.local_file ?? ""}`}
+            >
+              {model.exact_match ? "Скачано" : "Есть в семействе"}
+            </Badge>
+          </Tooltip>
         )}
-      </Button>
+        <Button
+          ref={setDownloadButtonRef}
+          size="sm"
+          variant="secondary"
+          onClick={() => onPick(model.id)}
+          disabled={isBusy}
+          aria-label={`Скачать ${model.id}`}
+          aria-busy={isBusy}
+        >
+          {isBusy ? (
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+          ) : (
+            <Download className="h-4 w-4" aria-hidden="true" />
+          )}
+        </Button>
+      </div>
+      {picker && (
+        <ModelFilePicker
+          picker={picker}
+          busy={isBusy}
+          onSelectFile={onSelectFile}
+          onDownloadPicked={onDownloadPicked}
+          onClose={onClosePicker}
+        />
+      )}
+    </div>
+  );
+}
+
+function ModelFilePicker({
+  picker,
+  busy,
+  onSelectFile,
+  onDownloadPicked,
+  onClose,
+}: {
+  picker: FilePickerState;
+  busy: boolean;
+  onSelectFile: (rfilename: string) => void;
+  onDownloadPicked: (modelId: string, rfilename: string) => void;
+  onClose: () => void;
+}) {
+  const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const [focusedIndex, setFocusedIndex] = useState(0);
+
+  useEffect(() => {
+    if (picker.loading || picker.files.length === 0) return;
+    const selectedIndex = picker.selected
+      ? picker.files.findIndex((f) => f.rfilename === picker.selected)
+      : 0;
+    const idx = selectedIndex >= 0 ? selectedIndex : 0;
+    setFocusedIndex(idx);
+    requestAnimationFrame(() => optionRefs.current[idx]?.focus());
+  }, [picker.loading, picker.files, picker.selected]);
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    const len = picker.files.length;
+    if (len === 0) return;
+    const idx = Math.min(Math.max(focusedIndex, 0), len - 1);
+    const focusAt = (next: number) => {
+      const clamped = ((next % len) + len) % len;
+      setFocusedIndex(clamped);
+      optionRefs.current[clamped]?.focus();
+    };
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") {
+      e.preventDefault();
+      focusAt(idx + 1);
+    } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+      e.preventDefault();
+      focusAt(idx - 1);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      focusAt(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      focusAt(len - 1);
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      onSelectFile(picker.files[idx].rfilename);
+    }
+  };
+
+  return (
+    <div
+      className="rounded-md border border-edge bg-card p-3 flex flex-col gap-2"
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onClose();
+        }
+      }}
+    >
+      {picker.loading ? (
+        <p className="text-sm text-muted" role="status">Загрузка файлов...</p>
+      ) : picker.error ? (
+        <p className="text-sm text-error" role="alert">{picker.error}</p>
+      ) : picker.files.length === 0 ? (
+        <p className="text-sm text-muted" role="status">В репозитории нет .basalt файлов</p>
+      ) : (
+        <>
+          <p className="text-sm text-muted">Выберите файл модели для {picker.modelId}:</p>
+          <div
+            role="radiogroup"
+            aria-label="Файл модели"
+            onKeyDown={handleKeyDown}
+            className="flex flex-col gap-1"
+          >
+            {picker.files.map((file, index) => {
+              const checked = picker.selected === file.rfilename;
+              return (
+                <button
+                  key={file.rfilename}
+                  ref={(el) => {
+                    optionRefs.current[index] = el;
+                  }}
+                  type="button"
+                  role="radio"
+                  aria-checked={checked}
+                  tabIndex={index === focusedIndex ? 0 : -1}
+                  onFocus={() => setFocusedIndex(index)}
+                  onClick={() => {
+                    setFocusedIndex(index);
+                    onSelectFile(file.rfilename);
+                  }}
+                  className={`w-full flex items-center gap-2 rounded-md border px-3 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${checked ? "border-accent bg-accent/10" : "border-edge hover:bg-sunken"}`}
+                >
+                  <span
+                    className={`h-4 w-4 shrink-0 rounded-full border flex items-center justify-center ${checked ? "border-accent" : "border-strong"}`}
+                    aria-hidden="true"
+                  >
+                    {checked && <span className="h-2 w-2 rounded-full bg-accent" />}
+                  </span>
+                  <span className="flex-1 min-w-0">
+                    <span className="block text-sm text-ink break-all">{file.rfilename}</span>
+                    <span className="block text-xs text-muted">
+                      {file.size_bytes > 0 ? formatBytes(file.size_bytes) : "размер неизвестен"}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              onClick={() => {
+                if (picker.selected) onDownloadPicked(picker.modelId, picker.selected);
+              }}
+              disabled={!picker.selected || busy}
+              aria-busy={busy}
+            >
+              {busy ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Download className="h-4 w-4" aria-hidden="true" />
+              )}
+              {busy ? "Скачивание..." : "Скачать выбранный"}
+            </Button>
+            <Button size="sm" variant="secondary" onClick={onClose}>
+              Закрыть
+            </Button>
+          </div>
+        </>
+      )}
     </div>
   );
 }
