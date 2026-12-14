@@ -26,7 +26,7 @@ Reversible/local решения принимает сам и фиксирует 
 3. Gate#1: tester+critic, вердикты файлами в `changes/<id>/reviews/`.
 4. Apply: developer, свой worktree `.claude/worktrees/<id>`, ветка `feat/<id>` или `fix/<id>`.
 5. Локальные гейты (см. раздел 5).
-6. Gate#2: critic adversarial.
+6. Gate#2: critic adversarial; для user-visible изменения — прогон `.claude/skills/feature-map-audit` (карта фичей → юзкейсы → рой тестеров), находки в `reviews/usecase-audit-*.md`, blocker закрыть до merge, остальное в `openspec/backlog.md`.
 7. PR в main (trailer `Change: <id>`, без Co-Authored-By).
 8. CI зелёный.
 9. Merge в main (обычный merge, не squash; ветку удалить).

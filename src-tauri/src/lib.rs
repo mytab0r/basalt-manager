@@ -1,6 +1,7 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State, tray::TrayIconBuilder, menu::{Menu, MenuItem}, image::Image};
 use tokio::process::{Child, Command};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -16,6 +17,7 @@ pub fn run() {
             basalt: Arc::new(Mutex::new(BasaltState::default())),
             tunnel: Arc::new(Mutex::new(TunnelState::default())),
             stderr_buffer: Arc::new(Mutex::new(VecDeque::new())),
+            config_backups: Arc::new(Mutex::new(HashSet::new())),
         })
         .invoke_handler(tauri::generate_handler![
             start_basalt,
@@ -35,6 +37,10 @@ pub fn run() {
             save_settings,
             list_ssh_hosts,
             browse_models,
+            preview_basalt_launch,
+            get_models_dir,
+            read_basalt_config,
+            write_basalt_config,
         ])
         .setup(|app| {
             // Create tray menu
@@ -96,18 +102,70 @@ struct BasaltState {
     manually_stopped: bool,
     started_at: Option<Instant>,
     restart_count: u32,
+    /// True while spawned or waiting to auto-restart. The monitor owns writes;
+    /// status reads this and never reaps, so polling cannot steal the exit.
+    active: bool,
+    /// Effective health-check URL from the launch config, kept for the poller
+    /// so an unsaved `basalt_url` is not silently ignored.
+    url: Option<String>,
+}
+
+#[derive(Clone)]
+struct TunnelLaunch {
+    host: String,
+    port: u64,
+    remote: String,
+    keepalive: u64,
 }
 
 #[derive(Default)]
 struct TunnelState {
     child: Option<Child>,
     started_at: Option<Instant>,
+    /// True from `start_tunnel` until stop/failure, including the restart backoff
+    /// window. Guards a second supervisor and keeps Stop available.
+    active: bool,
+    /// Launch config captured at start; the supervisor relaunches from this,
+    /// not from the (possibly unsaved) disk config.
+    launch: Option<TunnelLaunch>,
+}
+
+/// A relaunch that dies sooner than this is a host-down flap, not a recovered
+/// session. Counted as a consecutive failure; 60s is the healthy baseline.
+const TUNNEL_HEALTHY_SESSION: Duration = Duration::from_secs(60);
+const TUNNEL_MAX_ATTEMPTS: u32 = 10;
+
+/// Next attempt number for a session of `session` seconds. A healthy session
+/// resets the budget to 1; anything shorter extends the failure streak. `ssh`
+/// spawns fine against an unreachable host, so a successful spawn alone proves
+/// nothing.
+fn tunnel_next_attempt(attempts: u32, session: Duration) -> u32 {
+    if session >= TUNNEL_HEALTHY_SESSION {
+        1
+    } else {
+        attempts + 1
+    }
+}
+
+/// A tunnel is running only while its ssh child is alive; a dead child is
+/// cleared so it never reads as running. The supervisor owns relaunch.
+fn tunnel_running(state: &mut TunnelState) -> bool {
+    let alive = match state.child.as_mut() {
+        Some(child) => matches!(child.try_wait(), Ok(None)),
+        None => false,
+    };
+    if !alive {
+        state.child = None;
+    }
+    alive
 }
 
 struct AppState {
     basalt: Arc<Mutex<BasaltState>>,
     tunnel: Arc<Mutex<TunnelState>>,
     stderr_buffer: Arc<Mutex<VecDeque<String>>>,
+    /// Canonical paths already backed up once this session (`.bak` per path).
+    config_backups: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 /// Redact secrets/hosts from a stderr line before it is logged or buffered.
@@ -141,10 +199,43 @@ fn spawn_stderr_drain(child: &mut Child, app: Option<AppHandle>, buffer: Arc<Mut
     }
 }
 
+/// Refuse Start while a process runs or the supervisor is in restart backoff:
+/// a second spawn would orphan the first child.
+fn basalt_start_guard(state: &BasaltState) -> Result<(), String> {
+    if state.active || state.child.is_some() {
+        Err("Basalt уже запускается или перезапускается".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Read-only status snapshot. The monitor is the only reaper; calling
+/// `try_wait` here would consume the exit and lose the crash toast + restart.
+fn basalt_status_snapshot(state: &BasaltState) -> (bool, u64) {
+    (
+        state.active,
+        state.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+    )
+}
+
+/// Take the child's exit exactly once and clear it. Sole reaper for Basalt.
+fn reap_basalt(state: &mut BasaltState) -> Option<std::io::Result<std::process::ExitStatus>> {
+    let outcome = match state.child.as_mut()?.try_wait() {
+        Ok(None) => return None,
+        Ok(Some(status)) => Ok(status),
+        Err(e) => Err(e),
+    };
+    state.child = None;
+    state.started_at = None;
+    Some(outcome)
+}
+
 #[tauri::command]
-async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    let config = load_config();
-    let (exe, config_dir) = resolve_basalt_launch(&config);
+async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_json::Value) -> Result<String, String> {
+    // Start and preview share launch_config: the argv/cwd shown is the argv/cwd spawned.
+    let launch = launch_config(&config);
+    let exe = launch.exe;
+    let config_dir = launch.dir;
     let config_dir = config_dir.as_deref();
 
     // Validate basalt_url before any request (SSRF mitigation)
@@ -166,15 +257,14 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
         return Err(format!("Basalt уже отвечает на {}: запущен вне приложения, сначала остановите его", url));
     }
 
-    let args = build_basalt_args(&config);
+    let args = launch.args;
 
     let mut basalt = state.basalt.lock().unwrap();
 
-    if basalt.child.is_some() {
-        return Err("Basalt уже запущен".to_string());
-    }
+    basalt_start_guard(&basalt)?;
 
     basalt.manually_stopped = false;
+    basalt.url = Some(url.to_string());
 
     let mut cmd = Command::new(&exe);
     cmd.args(&args)
@@ -194,6 +284,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
     let pid = child.id();
     basalt.child = Some(child);
     basalt.started_at = Some(Instant::now());
+    basalt.active = true;
 
     // Update tray icon to running (green)
     update_tray_icon(&app, "tray-running").ok();
@@ -207,19 +298,21 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
     let restart_buffer = state.stderr_buffer.clone();
 
     tokio::spawn(async move {
-        let mut child = {
+        // Poll the shared child instead of taking it: stop/status/tray must still
+        // find and kill the process. `None` means someone else took it (stop/quit).
+        let status = loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
             let mut guard = basalt_clone.lock().unwrap();
-            match guard.child.take() {
-                Some(c) => c,
-                None => return,
+            if guard.child.is_none() {
+                return;
+            }
+            if let Some(status) = reap_basalt(&mut guard) {
+                break status;
             }
         };
-        let status = child.wait().await;
 
         let should_restart = {
             let mut basalt = basalt_clone.lock().unwrap();
-            basalt.child = None;
-            basalt.started_at = None;
 
             match status {
                 Ok(exit_status) => {
@@ -230,6 +323,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
                         true
                     } else {
                         basalt.restart_count = 0;
+                        basalt.active = false;
                         false
                     }
                 }
@@ -239,6 +333,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
                         app_clone.emit("basalt-crashed", format!("Process error: {}", e)).ok();
                         true
                     } else {
+                        basalt.active = false;
                         false
                     }
                 }
@@ -256,6 +351,13 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
 
             while attempts < 10 {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
+                {
+                    let b = basalt_clone.lock().unwrap();
+                    // Stop clears `active`; a stale backoff must not resurrect it.
+                    if !b.active || b.manually_stopped {
+                        return;
+                    }
+                }
 
                 let mut restart_cmd = Command::new(&restart_exe);
                 restart_cmd.args(&restart_args)
@@ -269,6 +371,13 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
                     Ok(mut new_child) => {
                         spawn_stderr_drain(&mut new_child, Some(app_clone.clone()), restart_buffer.clone());
                         let mut b = basalt_clone.lock().unwrap();
+                        // A child already there means Stop+Start raced our spawn:
+                        // kill ours and leave theirs (and its monitor) alone.
+                        if !b.active || b.manually_stopped || b.child.is_some() {
+                            drop(b);
+                            let _ = new_child.start_kill();
+                            return;
+                        }
                         b.child = Some(new_child);
                         b.started_at = Some(Instant::now());
                         b.restart_count = 0;
@@ -287,6 +396,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
 
             if attempts >= 10 {
                 eprintln!("Basalt: max restart attempts reached");
+                basalt_clone.lock().unwrap().active = false;
                 update_tray_icon(&app_clone, "tray-stopped").ok();
                 app_clone.emit("basalt-restart-failed", "Max restart attempts reached").ok();
             }
@@ -298,13 +408,21 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
 
 #[tauri::command]
 async fn stop_basalt(state: State<'_, AppState>) -> Result<String, String> {
-    let child = state.basalt.lock().unwrap().child.take();
-    state.basalt.lock().unwrap().manually_stopped = true;
+    let (child, was_active) = {
+        let mut basalt = state.basalt.lock().unwrap();
+        // `active` also covers the restart-backoff window, where child is None.
+        let was_active = basalt.active || basalt.child.is_some();
+        basalt.active = false;
+        basalt.manually_stopped = true;
+        basalt.started_at = None;
+        (basalt.child.take(), was_active)
+    }; // guard dropped before await
 
     if let Some(mut child) = child {
         // Try graceful shutdown first
         let _ = child.kill().await;
-
+    }
+    if was_active {
         Ok("Basalt остановлен".to_string())
     } else {
         Err("Basalt не запущен".to_string())
@@ -360,97 +478,115 @@ async fn basalt_health_ok(url: &str) -> bool {
     }
 }
 
+/// Status of the app-spawned process, not the poll URL's guess.
+fn basalt_status_line(spawned: bool, health_ok: bool, uptime: u64) -> String {
+    match (spawned, health_ok) {
+        (true, true) => format!("online:{}s", uptime),
+        (false, true) => "online-ext:0s".to_string(),
+        (true, false) => "offline:0s".to_string(),
+        (false, false) => "stopped".to_string(),
+    }
+}
+
+/// Saved launch URL wins over the disk config so an unsaved `basalt_url` still polls.
+fn status_url(saved: Option<&str>, config: &serde_json::Value) -> String {
+    saved
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            config
+                .get("basalt_url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:8080/health".to_string())
+}
+
 #[tauri::command]
 async fn get_basalt_status(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
     // Status distinguishes spawned vs external via health check.
     let _ = app;
-    let config = load_config();
-    let url = config
-        .get("basalt_url")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("http://127.0.0.1:8080/health");
+    let saved_url = state.basalt.lock().unwrap().url.clone();
+    let disk = if saved_url.is_none() { load_config() } else { serde_json::json!({}) };
+    let url = status_url(saved_url.as_deref(), &disk);
 
-    let spawned = state.basalt.lock().unwrap().child.is_some();
-    let health_ok = basalt_health_ok(url).await;
+    let (spawned, uptime) = {
+        // Read shared status only: the monitor is the sole reaper, so polling
+        // can never steal the exit and lose the crash toast + auto-restart.
+        let basalt = state.basalt.lock().unwrap();
+        basalt_status_snapshot(&basalt)
+    };
+    let health_ok = basalt_health_ok(&url).await;
 
-    match (spawned, health_ok) {
-        (true, true) => {
-            let uptime = state
-                .basalt
-                .lock()
-                .unwrap()
-                .started_at
-                .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0);
-            Ok(format!("online:{}s", uptime))
-        }
-        (false, true) => Ok("online-ext:0s".to_string()),
-        (true, false) => Ok("offline:0s".to_string()),
-        (false, false) => Ok("stopped".to_string()),
-    }
+    Ok(basalt_status_line(spawned, health_ok, uptime))
 }
 
-#[tauri::command]
-async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    let config = load_config();
-
-    let mut tunnel = state.tunnel.lock().unwrap();
-    if tunnel.child.is_some() {
-        return Err("Туннель уже запущен".to_string());
-    }
-
-    // Reverse SSH tunnel, same shape as the user's script:
-    // ssh -N -T -p PORT -o BatchMode=yes ... -R REMOTE_SPEC user@host
-    let host = config
-        .get("tunnel")
+fn parse_tunnel_launch(config: &serde_json::Value) -> Result<TunnelLaunch, String> {
+    let tunnel = config.get("tunnel");
+    let host = tunnel
         .and_then(|t| t.get("ssh_host"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or("Укажите SSH-хост туннеля в настройках")?;
-    let port = config
-        .get("tunnel")
+    let port = tunnel
         .and_then(|t| t.get("ssh_port"))
         .and_then(|v| v.as_u64())
         .unwrap_or(22);
-    let remote = config
-        .get("tunnel")
+    let remote = tunnel
         .and_then(|t| t.get("remote_spec"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or("Укажите remote spec туннеля в настройках")?;
     validate_remote_spec(remote)?;
     validate_port(port)?;
-    let keepalive = config
-        .get("tunnel")
+    let keepalive = tunnel
         .and_then(|t| t.get("keepalive_secs"))
         .and_then(|v| v.as_u64())
         .unwrap_or(30);
+    Ok(TunnelLaunch { host: host.to_string(), port, remote: remote.to_string(), keepalive })
+}
 
+/// Reverse SSH tunnel, same shape as the user's script:
+/// ssh -N -T -p PORT -o BatchMode=yes ... -R REMOTE_SPEC user@host
+fn spawn_ssh(launch: &TunnelLaunch) -> std::io::Result<Child> {
     let mut cmd = Command::new("ssh");
-    cmd.args(["-N", "-T", "-p", &port.to_string()])
+    cmd.args(["-N", "-T", "-p", &launch.port.to_string()])
         .args([
             "-o", "BatchMode=yes",
-            "-o", &format!("ServerAliveInterval={}", keepalive),
+            "-o", &format!("ServerAliveInterval={}", launch.keepalive),
             "-o", "ServerAliveCountMax=3",
             "-o", "ExitOnForwardFailure=yes",
             "-o", "StrictHostKeyChecking=accept-new",
-            "-R", &remote,
+            "-R", &launch.remote,
             "--",
         ])
-        .arg(host)
+        .arg(&launch.host)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
+    cmd.spawn()
+}
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить ssh: {}", e))?;
+#[tauri::command]
+async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_json::Value) -> Result<String, String> {
+    // One source of truth: launch from the config the UI shows, not the disk copy.
+    let launch = parse_tunnel_launch(&config)?;
+
+    let mut tunnel = state.tunnel.lock().unwrap();
+    // `active` also covers the restart-backoff window, where `child` is None.
+    if tunnel.active || tunnel.child.is_some() {
+        return Err("Туннель уже запущен".to_string());
+    }
+
+    let mut child = spawn_ssh(&launch).map_err(|e| format!("Не удалось запустить ssh: {}", e))?;
 
     spawn_stderr_drain(&mut child, Some(app.clone()), state.stderr_buffer.clone());
 
     let pid = child.id();
     tunnel.child = Some(child);
     tunnel.started_at = Some(Instant::now());
+    tunnel.active = true;
+    tunnel.launch = Some(launch.clone());
     drop(tunnel);
 
     // Keepalive supervisor: restart ssh on drop, like the user's PowerShell loop.
@@ -460,75 +596,76 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
     let supervisor_buffer = state.stderr_buffer.clone();
     tokio::spawn(async move {
         let mut attempts: u32 = 0;
+        // Set on every successful spawn; only a long enough session resets the
+        // failure streak (the spawn itself succeeds on an unreachable host).
+        let mut spawned_at = Some(Instant::now());
         loop {
-            let exited = {
+            // Wait for the current child to exit (or for Stop to be requested).
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 let mut guard = tunnel_clone.lock().unwrap();
-                match guard.child.as_mut() {
-                    Some(c) => match c.try_wait() {
-                        Ok(Some(_)) => {
-                            guard.child = None;
-                            true
-                        }
-                        Ok(None) => false,
-                        Err(_) => {
-                            guard.child = None;
-                            true
-                        }
-                    },
-                    None => true, // stopped manually
+                if !guard.active {
+                    return;
                 }
-            };
-            if !exited {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-            // Child gone: manual stop or crash
-            {
-                let guard = tunnel_clone.lock().unwrap();
-                if guard.child.is_none() && guard.started_at.is_none() {
+                let exited = match guard.child.as_mut() {
+                    Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
+                    None => true,
+                };
+                if exited {
+                    guard.child = None;
                     break;
                 }
             }
-            attempts += 1;
-            if attempts >= 10 {
-                app_clone.emit("tunnel-restart-failed", "Туннель не восстанавливается (10 попыток)").ok();
-                break;
-            }
-            // Crash: wait and relaunch
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            app_clone.emit("tunnel-restarting", "").ok();
-            let config = load_config();
-            let host = config.get("tunnel").and_then(|t| t.get("ssh_host")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let remote = config.get("tunnel").and_then(|t| t.get("remote_spec")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let port = config.get("tunnel").and_then(|t| t.get("ssh_port")).and_then(|v| v.as_u64()).unwrap_or(22);
-            if host.is_empty() || remote.is_empty() {
-                break;
-            }
-            let keepalive = config.get("tunnel").and_then(|t| t.get("keepalive_secs")).and_then(|v| v.as_u64()).unwrap_or(30);
-            if let Err(e) = validate_remote_spec(&remote).and_then(|_| validate_port(port)) {
-                eprintln!("Tunnel relaunch aborted: {}", e);
-                app_clone.emit("tunnel-restart-failed", format!("Неверная конфигурация туннеля: {}", e)).ok();
-                break;
-            }
-            let mut cmd = Command::new("ssh");
-            let new_child = cmd
-                .args(["-N", "-T", "-p", &port.to_string()])
-                .args(["-o", "BatchMode=yes", "-o", &format!("ServerAliveInterval={}", keepalive), "-o", "ServerAliveCountMax=3", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new", "-R", &remote, "--"])
-                .arg(&host)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .spawn();
-            match new_child {
-                Ok(mut c) => {
-                    spawn_stderr_drain(&mut c, Some(app_clone.clone()), supervisor_buffer.clone());
+
+            let session = spawned_at.map(|t| t.elapsed()).unwrap_or_default();
+            attempts = tunnel_next_attempt(attempts, session);
+
+            // Relaunch until success or the attempt budget is spent.
+            loop {
+                if attempts > TUNNEL_MAX_ATTEMPTS {
+                    app_clone.emit("tunnel-restart-failed", "Туннель не восстанавливается (10 попыток)").ok();
                     let mut guard = tunnel_clone.lock().unwrap();
-                    guard.child = Some(c);
-                    break; // back to polling; reset attempts on success below
+                    guard.active = false;
+                    guard.started_at = None;
+                    guard.launch = None;
+                    return;
                 }
-                Err(e) => {
-                    eprintln!("Tunnel relaunch failed: {}", e);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
+                app_clone.emit("tunnel-restarting", "").ok();
+
+                // Backoff capped at 60s; 1s slices so Stop interrupts it.
+                let delay = (10u64 * attempts as u64).min(60);
+                let mut stopped = false;
+                for _ in 0..delay {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if !tunnel_clone.lock().unwrap().active {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    return;
+                }
+
+                let launch = match tunnel_clone.lock().unwrap().launch.clone() {
+                    Some(l) => l,
+                    None => return,
+                };
+                match spawn_ssh(&launch) {
+                    Ok(mut c) => {
+                        spawn_stderr_drain(&mut c, Some(app_clone.clone()), supervisor_buffer.clone());
+                        let mut guard = tunnel_clone.lock().unwrap();
+                        if !guard.active {
+                            let _ = c.start_kill();
+                            return;
+                        }
+                        guard.child = Some(c);
+                        spawned_at = Some(Instant::now());
+                        break; // back to polling
+                    }
+                    Err(e) => {
+                        eprintln!("Tunnel relaunch failed: {}", e);
+                        attempts += 1;
+                    }
                 }
             }
         }
@@ -539,33 +676,52 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>) -> Result<Stri
 
 #[tauri::command]
 async fn stop_tunnel(state: State<'_, AppState>) -> Result<String, String> {
-    let child = {
+    let (child, was_active) = {
         let mut guard = state.tunnel.lock().unwrap();
-        let child = guard.child.take();
-        if child.is_some() {
-            guard.started_at = None; // signal supervisor to exit
-        }
-        child
+        take_tunnel_for_stop(&mut guard)
     }; // guard dropped before await
 
     if let Some(mut child) = child {
         let _ = child.kill().await;
+    }
+    if was_active {
         Ok("Туннель остановлен".to_string())
     } else {
         Err("Туннель не запущен".to_string())
     }
 }
 
+/// `running` = live child, `restarting` = supervisor alive in backoff (Stop must
+/// stay available), `stopped` = neither.
+fn tunnel_status_line(running: bool, active: bool, uptime: u64) -> String {
+    if running {
+        format!("running:{}s", uptime)
+    } else if active {
+        "restarting".to_string()
+    } else {
+        "stopped".to_string()
+    }
+}
+
+/// Clear the tunnel for Stop. Split out because the command's `State` cannot be
+/// built in tests; the supervisor exits on `active == false`.
+fn take_tunnel_for_stop(state: &mut TunnelState) -> (Option<Child>, bool) {
+    let was_active = state.active || state.child.is_some();
+    state.active = false;
+    state.started_at = None;
+    state.launch = None;
+    (state.child.take(), was_active)
+}
+
 #[tauri::command]
 fn get_tunnel_status(state: State<'_, AppState>) -> Result<String, String> {
-    let tunnel = state.tunnel.lock().unwrap();
-
-    if tunnel.child.is_some() {
-        let uptime = tunnel.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        Ok(format!("running:{}s", uptime))
-    } else {
-        Ok("stopped".to_string())
-    }
+    let mut tunnel = state.tunnel.lock().unwrap();
+    let running = tunnel_running(&mut tunnel);
+    Ok(tunnel_status_line(
+        running,
+        tunnel.active,
+        tunnel.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+    ))
 }
 
 fn load_tray_image(name: &str) -> Result<Image<'static>, String> {
@@ -626,6 +782,11 @@ pub struct ModelInfo {
     pub likes: u64,
     pub pipeline_tag: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub downloaded: bool,
+    #[serde(default)]
+    pub exact_match: bool,
+    pub local_file: Option<String>,
 }
 
 /// One family of GGUF variants (e.g. "Qwen/Qwen4-35B-A3B") with all the
@@ -634,7 +795,21 @@ pub struct ModelInfo {
 pub struct ModelGroup {
     pub family: String,
     pub downloads: u64,
+    pub downloaded: bool,
     pub models: Vec<ModelInfo>,
+}
+
+/// Catalog plus a non-fatal local-scan failure (catalog still renders).
+#[derive(Serialize, Clone)]
+pub struct CatalogResponse {
+    pub groups: Vec<ModelGroup>,
+    pub local_scan_error: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct ModelsDirInfo {
+    pub path: String,
+    pub exists: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -646,47 +821,142 @@ pub struct DownloadProgress {
     pub file_name: String,
 }
 
+fn last_path_segment(raw: &str) -> &str {
+    raw.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(raw)
+}
+
+/// Shared normalization of both catalog ids and local file names: last segment,
+/// lowercase, `.gguf`/`-GGUF` stripped, shard `-00001-of-00002` stripped.
+fn normalize_model_key(raw: &str) -> String {
+    static SHARD: OnceLock<regex::Regex> = OnceLock::new();
+    let shard = SHARD.get_or_init(|| regex::Regex::new(r"-\d{5}-of-\d{5}$").unwrap());
+    let mut s = last_path_segment(raw).to_lowercase();
+    if let Some(x) = s.strip_suffix(".gguf") {
+        s = x.to_string();
+    }
+    if let Some(x) = s.strip_suffix("-gguf") {
+        s = x.to_string();
+    }
+    shard.replace(&s, "").into_owned()
+}
+
 fn family_key(id: &str, tags: &[serde_json::Value]) -> String {
     // Prefer the explicit base_model tag the uploader set.
-    if let Some(bm) = tags.iter().filter_map(|t| t.as_str()).find(|t| t.starts_with("base_model:")) {
-        return bm["base_model:".len()..].to_string();
-    }
-    // Fallback: repo name minus GGUF/quantization suffix.
-    let name = id.split('/').next_back().unwrap_or(id);
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in name.chars() {
-        if ch.is_uppercase() && !out.is_empty() && out.chars().last().map(|c| c.is_lowercase()).unwrap_or(false) {
-            // start of a suffix word like "GGUF" or "Instruct"
-            break;
+    let raw = tags
+        .iter()
+        .filter_map(|t| t.as_str())
+        .find(|t| t.starts_with("base_model:"))
+        .map(|t| &t["base_model:".len()..])
+        .unwrap_or(id);
+    let mut key = normalize_model_key(raw);
+    // Repo ids and hand-downloaded files carry quant suffixes; strip only those so
+    // both sides normalize the same. Size (`30b`, `8b`) and architecture (`a3b`)
+    // stay: they distinguish families.
+    static QUANT: OnceLock<regex::Regex> = OnceLock::new();
+    let quant = QUANT.get_or_init(|| {
+        regex::Regex::new(r"(?i)(?:GGUF|(?:I?Q[0-9][A-Z0-9_]*)|(?:BF16|F16|F32))$").unwrap()
+    });
+    loop {
+        let trimmed = key.trim_end_matches(['-', '_', '.']).to_string();
+        match quant.find(&trimmed) {
+            Some(m) if m.start() > 0 => key = trimmed[..m.start()].to_string(),
+            _ => {
+                key = trimmed;
+                break;
+            }
         }
-        if ch == '-' || ch == '_' || ch == '.' {
-            prev_dash = true;
-            out.push(ch);
-            continue;
-        }
-        prev_dash = false;
-        out.push(ch);
     }
-    // Trim trailing separators and quant tokens (Q4_K_M, 7B, etc.)
-    let mut trimmed = out.trim_end_matches(['-', '_', '.']);
-    // Remove trailing quant tokens like GGUF, Q4_K_M, 7B, A3B, etc.
-    let quant_regex = regex::Regex::new(r"(?i)(?:GGUF|Q[0-9][A-Z0-9_]*|[0-9]+B(?:-A[0-9]+B)?|Instruct|Base|Uncensored|Abliterated|Heretic|GSQ|RCO|MLX|Exllama|Awq|Gptq)$").unwrap();
-    if let Some(mat) = quant_regex.find(trimmed) {
-        trimmed = &trimmed[..mat.start()].trim_end_matches(['-', '_', '.']);
-    }
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    let result = parts.last().copied().unwrap_or("").to_string();
-    if result.is_empty() {
-        name.to_string()
+    if key.is_empty() {
+        normalize_model_key(raw)
     } else {
-        result
+        key
     }
+}
+
+/// Match a catalog repo against local files: exact (normalized equality) first,
+/// family second. Returns (exact, local name). N-01: exact overrides family.
+fn local_match(local: &[LocalModelInfo], repo_id: &str, tags: &[serde_json::Value]) -> Option<(bool, String)> {
+    let repo_exact = normalize_model_key(repo_id);
+    let stem_of = |name: &str| -> String {
+        Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(name)
+            .to_string()
+    };
+    for l in local {
+        if normalize_model_key(&stem_of(&l.name)) == repo_exact {
+            return Some((true, l.name.clone()));
+        }
+    }
+    let repo_family = family_key(repo_id, tags);
+    for l in local {
+        if family_key(&stem_of(&l.name), &[]) == repo_family {
+            return Some((false, l.name.clone()));
+        }
+    }
+    None
+}
+
+
+
+/// Resolve the models dir and scan it. A failure degrades the catalog instead of failing it.
+fn local_models_for(models_dir: Option<&str>) -> (Option<Vec<LocalModelInfo>>, Option<String>) {
+    match resolve_models_dir(models_dir) {
+        Ok(dir) => match scan_models_in(&dir) {
+            Ok(list) => (Some(list), None),
+            Err(e) => (None, Some(e)),
+        },
+        Err(e) => (None, Some(e)),
+    }
+}
+
+/// One comparator for rows and groups: downloaded desc, downloads desc,
+/// lowercase name asc, id/path bytes asc.
+fn model_sort_key(downloaded: bool, downloads: u64, name: &str, id: &str) -> (std::cmp::Reverse<(bool, u64)>, String, Vec<u8>) {
+    (std::cmp::Reverse((downloaded, downloads)), name.to_lowercase(), id.as_bytes().to_vec())
+}
+
+/// Merge local hits into catalog entries BEFORE grouping (tags stay available), then sort.
+fn build_catalog(entries: Vec<(ModelInfo, Vec<serde_json::Value>)>, local: Option<&[LocalModelInfo]>) -> Vec<ModelGroup> {
+    let mut groups: Vec<(String, u64, bool, Vec<ModelInfo>)> = vec![];
+    for (mut info, tags) in entries {
+        if let Some(local) = local {
+            if let Some((exact, file)) = local_match(local, &info.id, &tags) {
+                info.downloaded = true;
+                info.exact_match = exact;
+                info.local_file = Some(format!("{}.gguf", file));
+            }
+        }
+        let key = family_key(&info.id, &tags);
+        match groups.iter_mut().find(|(k, _, _, _)| *k == key) {
+            Some((_, total, downloaded, list)) => {
+                *total += info.downloads;
+                *downloaded |= info.downloaded;
+                list.push(info);
+            }
+            None => {
+                let downloads = info.downloads;
+                let downloaded = info.downloaded;
+                groups.push((key, downloads, downloaded, vec![info]));
+            }
+        }
+    }
+
+    let mut out: Vec<ModelGroup> = groups
+        .into_iter()
+        .map(|(family, downloads, downloaded, mut models)| {
+            models.sort_by_key(|m| model_sort_key(m.downloaded, m.downloads, &m.name, &m.id));
+            ModelGroup { family, downloads, downloaded, models }
+        })
+        .collect();
+    out.sort_by_key(|g| model_sort_key(g.downloaded, g.downloads, &g.family, &g.family));
+    out
 }
 
 /// Browse popular GGUF text models, grouped by base model family.
 #[tauri::command]
-async fn browse_models(limit: Option<u32>) -> Result<Vec<ModelGroup>, String> {
+async fn browse_models(limit: Option<u32>, models_dir: Option<String>) -> Result<CatalogResponse, String> {
     let url = format!(
         "https://huggingface.co/api/models?pipeline_tag=text-generation&sort=downloads&direction=-1&limit={}",
         limit.unwrap_or(100)
@@ -709,8 +979,7 @@ async fn browse_models(limit: Option<u32>) -> Result<Vec<ModelGroup>, String> {
         .await
         .map_err(|e| format!("Failed to parse response: {}", e))?;
 
-    let mut groups: Vec<(String, u64, Vec<ModelInfo>)> = vec![];
-
+    let mut entries: Vec<(ModelInfo, Vec<serde_json::Value>)> = vec![];
     for m in models {
         let tags: Vec<serde_json::Value> = m
             .get("tags")
@@ -727,31 +996,23 @@ async fn browse_models(limit: Option<u32>) -> Result<Vec<ModelGroup>, String> {
         };
         let info = ModelInfo {
             id: id.clone(),
-            name: id.clone(),
+            name: id,
             downloads: m.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0),
             likes: m.get("likes").and_then(|v| v.as_u64()).unwrap_or(0),
             pipeline_tag: m.get("pipeline_tag").and_then(|v| v.as_str()).map(|s| s.to_string()),
             description: None,
+            downloaded: false,
+            exact_match: false,
+            local_file: None,
         };
-        let key = family_key(&id, &tags);
-        match groups.iter_mut().find(|(k, _, _)| *k == key) {
-            Some((_, total, list)) => {
-                *total += info.downloads;
-                list.push(info);
-            }
-            None => groups.push((key, info.downloads, vec![info])),
-        }
+        entries.push((info, tags));
     }
 
-    groups.sort_by(|a, b| b.1.cmp(&a.1));
-
-    Ok(groups
-        .into_iter()
-        .map(|(family, downloads, mut models)| {
-            models.sort_by(|a, b| b.downloads.cmp(&a.downloads));
-            ModelGroup { family, downloads, models }
-        })
-        .collect())
+    let (local, local_scan_error) = local_models_for(models_dir.as_deref());
+    Ok(CatalogResponse {
+        groups: build_catalog(entries, local.as_deref()),
+        local_scan_error,
+    })
 }
 
 #[tauri::command]
@@ -801,6 +1062,9 @@ async fn search_models(query: String, limit: Option<u32>) -> Result<Vec<ModelInf
                 likes,
                 pipeline_tag,
                 description: None,
+                downloaded: false,
+                exact_match: false,
+                local_file: None,
             })
         })
         .take(limit.unwrap_or(20) as usize)
@@ -833,11 +1097,70 @@ async fn get_model_info(model_id: String) -> Result<serde_json::Value, String> {
     Ok(info)
 }
 
+/// Server-side half of the "file already exists" flow: first call (overwrite=false)
+/// errors with the target path; the UI confirms and retries with overwrite=true.
+fn ensure_download_target(file_path: &Path, overwrite: bool) -> Result<(), String> {
+    if file_path.exists() && !overwrite {
+        return Err(format!("Файл уже есть: {}", file_path.display()));
+    }
+    Ok(())
+}
+
+/// Move `.part` into place; on any failure the `.part` is removed and the old file kept.
+fn finalize_download(part_path: &Path, file_path: &Path) -> Result<(), String> {
+    let result = (|| -> Result<(), String> {
+        #[cfg(windows)]
+        if file_path.exists() {
+            std::fs::remove_file(file_path)
+                .map_err(|e| format!("Не удалось заменить {}: {}", file_path.display(), e))?;
+        }
+        std::fs::rename(part_path, file_path)
+            .map_err(|e| format!("Failed to finalize file {}: {}", file_path.display(), e))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(part_path);
+    }
+    result
+}
+
+/// `?blobs=true` is required or `siblings[].size` is absent (measured), and the
+/// repo id must keep its raw slash: HF answers 400 to `%2F` in this path.
+fn model_files_url(model_id: &str) -> String {
+    format!("https://huggingface.co/api/models/{}?blobs=true", model_id)
+}
+
+/// Largest GGUF sibling by `size` (skip entries without size, e.g. `.part`).
+fn pick_largest_gguf(siblings: &[serde_json::Value]) -> Option<(String, u64)> {
+    let mut best: Option<(String, u64)> = None;
+    for f in siblings {
+        let (Some(path), Some(size)) = (
+            f.get("rfilename").and_then(|v| v.as_str()),
+            f.get("size").and_then(|v| v.as_u64()),
+        ) else {
+            continue;
+        };
+        if !path.to_lowercase().ends_with(".gguf") {
+            continue;
+        }
+        match &best {
+            Some((_, cur)) if *cur >= size => {}
+            _ => best = Some((path.to_string(), size)),
+        }
+    }
+    best
+}
+
+/// Keeps `rfilename` subdirectories while escaping spaces and other unsafe chars.
+fn encode_rfilename(path: &str) -> String {
+    path.split('/')
+        .map(|seg| urlencoding::encode(seg).into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 #[tauri::command]
-async fn download_model(app: AppHandle, model_id: String) -> Result<String, String> {
-    let models_dir = dirs::download_dir()
-        .ok_or("Could not find downloads directory")?
-        .join("basalt-models");
+async fn download_model(app: AppHandle, model_id: String, models_dir: Option<String>, overwrite: bool) -> Result<String, String> {
+    let models_dir = resolve_models_dir(models_dir.as_deref())?;
 
     std::fs::create_dir_all(&models_dir)
         .map_err(|e| format!("Failed to create models dir: {}", e))?;
@@ -846,10 +1169,7 @@ async fn download_model(app: AppHandle, model_id: String) -> Result<String, Stri
 
     // List actual GGUF files in the repo and pick the largest quant,
     // instead of guessing <repo-name>.gguf which 404s on multi-quant repos.
-    let files_url = format!(
-        "https://huggingface.co/api/models/{}",
-        urlencoding::encode(&model_id)
-    );
+    let files_url = model_files_url(&model_id);
     let client = reqwest::Client::new();
     let repo = client
         .get(&files_url)
@@ -862,16 +1182,7 @@ async fn download_model(app: AppHandle, model_id: String) -> Result<String, Stri
     if repo.status().is_success() {
         if let Ok(info) = repo.json::<serde_json::Value>().await {
             if let Some(files) = info.get("siblings").and_then(|s| s.as_array()) {
-                for f in files {
-                    if let (Some(path), Some(size)) = (f.get("rfilename").and_then(|v| v.as_str()), f.get("size").and_then(|v| v.as_u64())) {
-                        if path.to_lowercase().ends_with(".gguf") {
-                            match gguf_file {
-                                Some((_, cur)) if cur >= size => {}
-                                _ => gguf_file = Some((path.to_string(), size)),
-                            }
-                        }
-                    }
-                }
+                gguf_file = pick_largest_gguf(files);
             }
         }
     }
@@ -882,12 +1193,13 @@ async fn download_model(app: AppHandle, model_id: String) -> Result<String, Stri
     };
     let download_url_path = gguf_file.as_ref().map(|(p, _)| p.as_str()).unwrap_or(file_name.as_str()).to_string();
     let file_path = models_dir.join(&file_name);
+    ensure_download_target(&file_path, overwrite)?;
     let part_path = models_dir.join(format!("{}.part", file_name));
 
     let download_url = format!(
         "https://huggingface.co/{}/resolve/main/{}",
         model_id,
-        urlencoding::encode(&download_url_path)
+        encode_rfilename(&download_url_path)
     );
 
     let response = client
@@ -941,8 +1253,7 @@ async fn download_model(app: AppHandle, model_id: String) -> Result<String, Stri
         return Err(e);
     }
 
-    std::fs::rename(&part_path, &file_path)
-        .map_err(|e| format!("Failed to finalize file: {}", e))?;
+    finalize_download(&part_path, &file_path)?;
 
     // Final event: must contain file_name (frontend reads it on completion)
     app.emit(
@@ -966,34 +1277,75 @@ pub struct LocalModelInfo {
     pub size_bytes: u64,
 }
 
-#[tauri::command]
-fn list_local_models() -> Result<Vec<LocalModelInfo>, String> {
-    let models_dir = dirs::download_dir()
-        .ok_or("Could not find downloads directory")?
-        .join("basalt-models");
+/// One resolver for download, scan and listing. Empty/blank -> Downloads/basalt-models.
+fn resolve_models_dir(configured: Option<&str>) -> Result<PathBuf, String> {
+    match configured.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => Ok(PathBuf::from(p)),
+        None => Ok(dirs::download_dir()
+            .ok_or("Не удалось определить папку загрузок")?
+            .join("basalt-models")),
+    }
+}
 
-    if !models_dir.exists() {
+/// Recursive scan (depth <= 4). Symlinked directories are not followed (no cycles),
+/// extension is case-insensitive, `name` is the relative path without `.gguf`.
+fn scan_models_in(dir: &Path) -> Result<Vec<LocalModelInfo>, String> {
+    if !dir.exists() {
         return Ok(vec![]);
     }
+    let mut out = vec![];
+    walk_models(dir, dir, 4, &mut out).map_err(|e| format!("Failed to read models dir {}: {}", dir.display(), e))?;
+    // N-04: identical stems in different subfolders both stay; order is deterministic.
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.as_bytes().cmp(b.name.as_bytes())));
+    Ok(out)
+}
 
-    let models: Vec<LocalModelInfo> = std::fs::read_dir(&models_dir)
-        .map_err(|e| format!("Failed to read models dir: {}", e))?
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let path = entry.path();
-            if !path.is_file() {
-                return None;
+fn walk_models(root: &Path, dir: &Path, depth_left: u32, out: &mut Vec<LocalModelInfo>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            if depth_left > 1 {
+                walk_models(root, &path, depth_left - 1, out)?;
             }
-            if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
-                return None;
-            }
-            let name = path.file_stem().and_then(|s| s.to_str())?.to_string();
-            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            Some(LocalModelInfo { name, size_bytes })
-        })
-        .collect();
+            continue;
+        }
+        // Symlinked dirs are skipped; symlinked files are read as files.
+        if file_type.is_symlink() && path.is_dir() {
+            continue;
+        }
+        let is_gguf = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("gguf"))
+            .unwrap_or(false);
+        if !is_gguf {
+            continue;
+        }
+        let rel = path.strip_prefix(root).unwrap_or(path.as_path()).with_extension("");
+        let name = rel.to_string_lossy().replace('\\', "/");
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        out.push(LocalModelInfo { name, size_bytes });
+    }
+    Ok(())
+}
 
+#[tauri::command]
+fn list_local_models(models_dir: Option<String>) -> Result<Vec<LocalModelInfo>, String> {
+    let dir = resolve_models_dir(models_dir.as_deref())?;
+    let mut models = scan_models_in(&dir)?;
+    models.sort_by_key(|m| model_sort_key(true, 0, &m.name, &m.name));
     Ok(models)
+}
+
+#[tauri::command]
+fn get_models_dir(models_dir: Option<String>) -> Result<ModelsDirInfo, String> {
+    let dir = resolve_models_dir(models_dir.as_deref())?;
+    Ok(ModelsDirInfo {
+        path: dir.to_string_lossy().into_owned(),
+        exists: dir.exists(),
+    })
 }
 
 #[tauri::command]
@@ -1025,13 +1377,130 @@ fn resolve_basalt_launch(config: &serde_json::Value) -> (String, Option<String>)
     (exe, dir)
 }
 
-/// Split basalt_extra_args by whitespace. Empty/none -> empty vec.
+struct ParsedArgs {
+    args: Vec<String>,
+    used_fallback: bool,
+}
+
+/// Tokenize extra args without shlex: POSIX semantics would eat Windows backslashes
+/// and treat `#` as a comment. Double quotes group; backslash and `#` are ordinary;
+/// `""` yields one empty token; an unclosed quote falls back to split_whitespace.
+fn parse_extra_args(s: &str) -> ParsedArgs {
+    let mut args: Vec<String> = vec![];
+    let mut cur = String::new();
+    let mut started = false;
+    let mut in_quotes = false;
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                started = true;
+            }
+            c if c.is_ascii_whitespace() && !in_quotes => {
+                if started {
+                    args.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if in_quotes {
+        return ParsedArgs {
+            args: s.split_whitespace().map(str::to_string).collect(),
+            used_fallback: true,
+        };
+    }
+    if started {
+        args.push(cur);
+    }
+    ParsedArgs { args, used_fallback: false }
+}
+
+/// Kept as the single accessor used by tests and callers.
+#[cfg(test)]
 fn build_basalt_args(config: &serde_json::Value) -> Vec<String> {
     config
         .get("basalt_extra_args")
         .and_then(|v| v.as_str())
-        .map(|s| s.split_whitespace().map(str::to_string).collect())
+        .map(|s| parse_extra_args(s).args)
         .unwrap_or_default()
+}
+
+struct LaunchConfig {
+    exe: String,
+    dir: Option<String>,
+    args: Vec<String>,
+    used_fallback: bool,
+}
+
+/// The one source of truth for preview AND spawn.
+fn launch_config(config: &serde_json::Value) -> LaunchConfig {
+    let (exe, dir) = resolve_basalt_launch(config);
+    let parsed = config
+        .get("basalt_extra_args")
+        .and_then(|v| v.as_str())
+        .map(parse_extra_args)
+        .unwrap_or(ParsedArgs { args: vec![], used_fallback: false });
+    LaunchConfig {
+        exe,
+        dir,
+        args: parsed.args,
+        used_fallback: parsed.used_fallback,
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct LaunchPreview {
+    pub exe: String,
+    pub dir: Option<String>,
+    pub args: Vec<String>,
+    pub display: String,
+    pub used_fallback: bool,
+}
+
+fn quote_segment(s: &str) -> String {
+    if s.is_empty() || s.contains(' ') || s.contains('"') {
+        // Backslash is left alone so Windows paths stay readable; launch uses no shell.
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// exe and cwd are always quoted: the spec's acceptance example shows
+/// `cd "/cfg" && "/opt/basalt" ...`; args are quoted only when needed.
+fn quote_always(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\\\""))
+}
+
+fn render_display(lc: &LaunchConfig) -> String {
+    let exe = quote_always(&lc.exe);
+    let cmd = if lc.args.is_empty() {
+        exe
+    } else {
+        format!("{} {}", exe, lc.args.iter().map(|a| quote_segment(a)).collect::<Vec<_>>().join(" "))
+    };
+    match lc.dir.as_deref().filter(|d| !d.is_empty()) {
+        Some(dir) => format!("cd {} && {}", quote_always(dir), cmd),
+        None => cmd,
+    }
+}
+
+#[tauri::command]
+fn preview_basalt_launch(config: serde_json::Value) -> Result<LaunchPreview, String> {
+    let lc = launch_config(&config);
+    let display = render_display(&lc);
+    Ok(LaunchPreview {
+        exe: lc.exe,
+        dir: lc.dir,
+        args: lc.args,
+        display,
+        used_fallback: lc.used_fallback,
+    })
 }
 
 fn load_config() -> serde_json::Value {
@@ -1065,8 +1534,257 @@ fn save_config(config: &serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
-fn merge_settings(config: &mut serde_json::Value, settings: serde_json::Value) {
-    if let serde_json::Value::Object(map) = settings {
+// ==================== Basalt config file (basalt_config.json) ====================
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ConfigStamp {
+    pub mtime_ms: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct BasaltConfigFile {
+    pub path: String,
+    pub value: serde_json::Value,
+    pub stamp: ConfigStamp,
+}
+
+fn file_stamp(path: &Path) -> Result<ConfigStamp, String> {
+    let md = std::fs::metadata(path)
+        .map_err(|e| format!("Не удалось прочитать {}: {}", path.display(), e))?;
+    let mtime_ms = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Ok(ConfigStamp { mtime_ms, size: md.len() })
+}
+
+fn unix_nanos() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+}
+
+/// N-06: restore a leftover `<path>.old.*` (Windows two-phase crash) BEFORE canonicalize,
+/// otherwise canonicalize on a missing path fails and the restore is unreachable.
+fn restore_old_file(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        return Ok(());
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Ok(());
+    };
+    let prefix = format!("{}.old.", name);
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Ok(());
+    };
+    let mut candidates: Vec<(SystemTime, String, PathBuf)> = vec![];
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        if !fname.starts_with(&prefix) {
+            continue;
+        }
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let mtime = entry.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(UNIX_EPOCH);
+        candidates.push((mtime, fname.to_string(), p));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_bytes().cmp(b.1.as_bytes())));
+    if let Some((_, _, newest)) = candidates.pop() {
+        std::fs::rename(&newest, path)
+            .map_err(|e| format!("Не удалось восстановить {}: {}", path.display(), e))?;
+    }
+    Ok(())
+}
+
+fn json_leaf_type(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// Every original leaf must keep its JSON type (a number sent as a string is rejected).
+fn check_types(path: &str, original: &serde_json::Value, new: &serde_json::Value) -> Result<(), String> {
+    match (original, new) {
+        (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
+            for (k, v) in a {
+                let child = if path.is_empty() { k.clone() } else { format!("{}.{}", path, k) };
+                match b.get(k) {
+                    Some(nv) => check_types(&child, v, nv)?,
+                    None => return Err(format!("Отсутствует ключ: {}", child)),
+                }
+            }
+            Ok(())
+        }
+        (serde_json::Value::Array(a), serde_json::Value::Array(b)) => {
+            if a.len() != b.len() {
+                return Err(format!("Изменилось число элементов {}", if path.is_empty() { "<root>" } else { path }));
+            }
+            for (i, (av, bv)) in a.iter().zip(b.iter()).enumerate() {
+                check_types(&format!("{}[{}]", path, i), av, bv)?;
+            }
+            Ok(())
+        }
+        _ => {
+            let (ot, nt) = (json_leaf_type(original), json_leaf_type(new));
+            if ot != nt {
+                return Err(format!(
+                    "Тип значения {} изменён: было {}, стало {}",
+                    if path.is_empty() { "<root>" } else { path },
+                    ot,
+                    nt
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `.bak` once per canonical path per session; an existing `.bak` is never overwritten.
+fn backup_once(backups: &Mutex<HashSet<PathBuf>>, canonical: &Path) -> Result<(), String> {
+    let mut set = backups.lock().unwrap();
+    if set.contains(canonical) {
+        return Ok(());
+    }
+    let name = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
+    let mut bak = canonical.with_file_name(format!("{}.bak", name));
+    if bak.exists() {
+        bak = canonical.with_file_name(format!("{}.{}.bak", name, unix_nanos()));
+    }
+    std::fs::copy(canonical, &bak)
+        .map_err(|e| format!("Не удалось создать резервную копию {}: {}", bak.display(), e))?;
+    set.insert(canonical.to_path_buf());
+    Ok(())
+}
+
+/// Windows cannot rename over an existing file: two-phase swap through a unique `.old`.
+/// Always compiled so the .old lifecycle is testable on Linux too.
+fn two_phase_rename(tmp: &Path, canonical: &Path) -> Result<(), String> {
+    let name = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
+    let parent = canonical.parent().ok_or_else(|| format!("Неверный путь: {}", canonical.display()))?;
+    let old = parent.join(format!("{}.old.{}", name, unix_nanos()));
+    if let Err(e) = std::fs::rename(canonical, &old) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("Не удалось записать {}: {}", canonical.display(), e));
+    }
+    if let Err(e) = std::fs::rename(tmp, canonical) {
+        let _ = std::fs::rename(&old, canonical);
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("Не удалось записать {}: {}", canonical.display(), e));
+    }
+    // Best effort: a leftover .old is restored on the next read, not a Save failure.
+    let _ = std::fs::remove_file(&old);
+    Ok(())
+}
+
+fn write_basalt_config_core(
+    backups: &Mutex<HashSet<PathBuf>>,
+    path: String,
+    value: serde_json::Value,
+    stamp: ConfigStamp,
+) -> Result<ConfigStamp, String> {
+    if path.trim().is_empty() {
+        return Err("Укажите файл конфига".to_string());
+    }
+    let p = PathBuf::from(&path);
+    restore_old_file(&p)?;
+    let canonical = std::fs::canonicalize(&p).map_err(|e| format!("Файл не найден: {}: {}", path, e))?;
+
+    let current = file_stamp(&canonical)?;
+    if current.mtime_ms != stamp.mtime_ms || current.size != stamp.size {
+        return Err("Конфиг изменился на диске, перечитайте его".to_string());
+    }
+    let content = std::fs::read_to_string(&canonical)
+        .map_err(|e| format!("Не удалось прочитать {}: {}", canonical.display(), e))?;
+    let original: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| format!("Файл не JSON: {}: {}", canonical.display(), e))?;
+    check_types("", &original, &value)?;
+
+    let metadata = std::fs::metadata(&canonical)
+        .map_err(|e| format!("Не удалось прочитать {}: {}", canonical.display(), e))?;
+    if metadata.permissions().readonly() {
+        return Err(format!("Файл только для чтения: {}", canonical.display()));
+    }
+
+    backup_once(backups, &canonical)?;
+
+    let name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Неверный путь: {}", canonical.display()))?;
+    let parent = canonical
+        .parent()
+        .ok_or_else(|| format!("Неверный путь: {}", canonical.display()))?;
+    let tmp = parent.join(format!("{}.tmp", name));
+    let json = serde_json::to_string_pretty(&value)
+        .map_err(|e| format!("Не удалось сериализовать конфиг: {}", e))?;
+
+    let write_result = (|| -> Result<(), String> {
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| format!("Не удалось создать {}: {}", tmp.display(), e))?;
+        std::io::Write::write_all(&mut f, json.as_bytes())
+            .map_err(|e| format!("Не удалось записать {}: {}", tmp.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("Не удалось сбросить {}: {}", tmp.display(), e))?;
+        // Copy the source permissions so a 0600 file stays 0600.
+        std::fs::set_permissions(&tmp, metadata.permissions())
+            .map_err(|e| format!("Не удалось выставить права {}: {}", tmp.display(), e))?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if cfg!(windows) {
+        two_phase_rename(&tmp, &canonical)?;
+    } else if let Err(e) = std::fs::rename(&tmp, &canonical) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Не удалось записать {}: {}", canonical.display(), e));
+    }
+
+    file_stamp(&canonical)
+}
+
+#[tauri::command]
+fn read_basalt_config(path: String) -> Result<BasaltConfigFile, String> {
+    if path.trim().is_empty() {
+        return Err("Укажите файл конфига".to_string());
+    }
+    let p = PathBuf::from(&path);
+    restore_old_file(&p)?;
+    let canonical = std::fs::canonicalize(&p).map_err(|e| format!("Файл не найден: {}: {}", path, e))?;
+    let content = std::fs::read_to_string(&canonical)
+        .map_err(|e| format!("Не удалось прочитать {}: {}", path, e))?;
+    let value: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| format!("Файл не JSON: {}: {}", path, e))?;
+    let stamp = file_stamp(&canonical)?;
+    Ok(BasaltConfigFile {
+        path: canonical.to_string_lossy().into_owned(),
+        value,
+        stamp,
+    })
+}
+
+#[tauri::command]
+fn write_basalt_config(
+    state: State<'_, AppState>,
+    path: String,
+    value: serde_json::Value,
+    stamp: ConfigStamp,
+) -> Result<ConfigStamp, String> {
+    write_basalt_config_core(&state.config_backups, path, value, stamp)
+}
+
+fn merge_settings(config: &mut serde_json::Value, settings: serde_json::Value) {    if let serde_json::Value::Object(map) = settings {
         for (k, v) in map {
             config[k] = v;
         }
@@ -1281,15 +1999,82 @@ mod tests {
     #[test]
     fn family_key_uses_base_model_tag() {
         let tags = vec![serde_json::json!("base_model:Qwen/Qwen3-30B"), serde_json::json!("gguf")];
-        assert_eq!(family_key("someuser/Qwen3-30B-GGUF", &tags), "Qwen/Qwen3-30B");
+        assert_eq!(family_key("someuser/Qwen3-30B-GGUF", &tags), "qwen3-30b");
     }
 
     #[test]
-    fn family_key_fallback_strips_quant_suffix() {
-        let tags: Vec<serde_json::Value> = vec![serde_json::json!("gguf")];
-        let key = family_key("Baiyunbuche/Qwen3-30B-A3B-GGUF", &tags);
-        assert!(key.contains("Qwen3"), "unexpected key: {}", key);
-        assert!(!key.contains("GGUF"));
+    fn family_key_keeps_size_strips_quant() {
+        // Quant/GGUF suffixes and shards are stripped; size and architecture stay.
+        assert_eq!(family_key("Baiyunbuche/Qwen3-30B-A3B-GGUF", &[]), "qwen3-30b-a3b");
+        assert_eq!(family_key("Qwen3-30B-A3B-Q4_K_M", &[]), "qwen3-30b-a3b");
+        assert_eq!(family_key("Qwen3-30B-A3B-Q8_0-00001-of-00002", &[]), "qwen3-30b-a3b");
+        assert_eq!(family_key("u/Qwen3-8B-GGUF", &[]), "qwen3-8b");
+        assert_ne!(family_key("u/Qwen3-8B-GGUF", &[]), family_key("u/Qwen3-30B-GGUF", &[]));
+    }
+
+    #[test]
+    fn download_url_targets_largest_sibling() {
+        assert_eq!(
+            model_files_url("Qwen/Qwen3-30B-A3B-GGUF"),
+            "https://huggingface.co/api/models/Qwen/Qwen3-30B-A3B-GGUF?blobs=true"
+        );
+        let siblings = vec![
+            serde_json::json!({"rfilename": "README.md", "size": 10}),
+            serde_json::json!({"rfilename": "model-Q4_K_M.gguf", "size": 100}),
+            serde_json::json!({"rfilename": "model-Q8_0.GGUF", "size": 200}),
+            serde_json::json!({"rfilename": "no-size.gguf"}),
+        ];
+        assert_eq!(
+            pick_largest_gguf(&siblings),
+            Some(("model-Q8_0.GGUF".to_string(), 200))
+        );
+        assert_eq!(pick_largest_gguf(&[serde_json::json!({"rfilename": "x.txt", "size": 1})]), None);
+        assert_eq!(encode_rfilename("sub dir/a b.gguf"), "sub%20dir/a%20b.gguf");
+    }
+
+    #[test]
+    fn status_lines_and_source() {
+        assert_eq!(basalt_status_line(true, true, 7), "online:7s");
+        assert_eq!(basalt_status_line(false, true, 0), "online-ext:0s");
+        assert_eq!(basalt_status_line(true, false, 0), "offline:0s");
+        assert_eq!(basalt_status_line(false, false, 0), "stopped");
+        // Tunnel vocabulary: running / restarting (backoff) / stopped.
+        assert_eq!(tunnel_status_line(true, true, 3), "running:3s");
+        assert_eq!(tunnel_status_line(false, true, 0), "restarting");
+        assert_eq!(tunnel_status_line(false, false, 0), "stopped");
+        // The saved launch URL wins over a stale disk config.
+        let disk = serde_json::json!({"basalt_url": "http://127.0.0.1:9000/health"});
+        assert_eq!(status_url(Some("http://127.0.0.1:8080/health"), &disk), "http://127.0.0.1:8080/health");
+        assert_eq!(status_url(None, &disk), "http://127.0.0.1:9000/health");
+        assert_eq!(status_url(None, &serde_json::json!({})), "http://127.0.0.1:8080/health");
+    }
+
+    #[test]
+    fn parse_tunnel_launch_reads_config_not_disk() {
+        let cfg = serde_json::json!({"tunnel": {
+            "ssh_host": "root@example", "ssh_port": 2222,
+            "remote_spec": "172.19.0.1:8090:127.0.0.1:8080", "keepalive_secs": 0
+        }});
+        let launch = parse_tunnel_launch(&cfg).unwrap();
+        assert_eq!(launch.host, "root@example");
+        assert_eq!(launch.port, 2222);
+        assert_eq!(launch.keepalive, 0);
+        assert!(parse_tunnel_launch(&serde_json::json!({"tunnel": {}})).is_err());
+        let bad = serde_json::json!({"tunnel": {"ssh_host": "h", "remote_spec": "1:2:3"}});
+        assert!(parse_tunnel_launch(&bad).is_err());
+    }
+
+    #[test]
+    fn merge_settings_form_keeps_selected_model() {
+        // The form payload omits selected_model; merge must not overwrite it.
+        let mut config = serde_json::json!({"selected_model": "fresh", "basalt_path": "/old"});
+        merge_settings(
+            &mut config,
+            serde_json::json!({"basalt_path": "/new", "models_dir": "", "basalt_url": "http://127.0.0.1:8080/health"}),
+        );
+        assert_eq!(config["selected_model"], "fresh");
+        assert_eq!(config["basalt_path"], "/new");
+        assert_eq!(config["models_dir"], "");
     }
 
     #[test]
@@ -1418,5 +2203,694 @@ Host other
         assert!(validate_basalt_url("http://user:pass@127.0.0.1:8080/health").is_err());
         assert!(validate_basalt_url("http://127.0.0.1:8080/health").is_ok());
         assert!(validate_basalt_url("https://8.8.8.8/health").is_err());
+    }
+
+    // ==================== ux-fixes-round3: helpers ====================
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("basalt-manager-test-{}-{}", tag, nanos));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn remove_dir(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn model_info(id: &str, downloads: u64) -> ModelInfo {
+        ModelInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            downloads,
+            likes: 0,
+            pipeline_tag: None,
+            description: None,
+            downloaded: false,
+            exact_match: false,
+            local_file: None,
+        }
+    }
+
+    fn local(name: &str) -> LocalModelInfo {
+        LocalModelInfo { name: name.to_string(), size_bytes: 1 }
+    }
+
+    // ==================== extra-args parser ====================
+
+    #[test]
+    fn parse_extra_args_quoted_spaces() {
+        let p = parse_extra_args(r#"--api-key "sk-a b""#);
+        assert_eq!(p.args, vec!["--api-key", "sk-a b"]);
+        assert!(!p.used_fallback);
+    }
+
+    #[test]
+    fn parse_extra_args_windows_path() {
+        assert_eq!(parse_extra_args(r"--model C:\Models\q.gguf").args, vec!["--model", r"C:\Models\q.gguf"]);
+    }
+
+    #[test]
+    fn parse_extra_args_empty_quotes() {
+        assert_eq!(parse_extra_args(r#"--x """#).args, vec!["--x", ""]);
+    }
+
+    #[test]
+    fn parse_extra_args_unbalanced() {
+        let p = parse_extra_args(r#"--model "C:\My Models\q.gguf"#);
+        assert!(p.used_fallback);
+        assert_eq!(p.args, vec!["--model", "\"C:\\My", "Models\\q.gguf"]);
+    }
+
+    #[test]
+    fn parse_extra_args_hash_and_single_quote() {
+        assert_eq!(parse_extra_args(r##"--x "#not-a-comment""##).args, vec!["--x", "#not-a-comment"]);
+        assert_eq!(parse_extra_args("--x 'literal'").args, vec!["--x", "'literal'"]);
+    }
+
+    #[test]
+    fn parse_extra_args_multiple_spaces_and_concat() {
+        assert_eq!(parse_extra_args("  --a   1  ").args, vec!["--a", "1"]);
+        assert_eq!(parse_extra_args(r#"a"b c""#).args, vec!["ab c"]);
+        assert!(parse_extra_args("").args.is_empty());
+    }
+
+    // ==================== preview / launch ====================
+
+    #[test]
+    fn preview_matches_launch() {
+        let cfg = serde_json::json!({
+            "basalt_path": "/opt/basalt",
+            "basalt_config_dir": "/cfg",
+            "basalt_extra_args": "--api-key \"sk-a b\""
+        });
+        let lc = launch_config(&cfg);
+        let pv = preview_basalt_launch(cfg).unwrap();
+        assert_eq!(pv.exe, lc.exe);
+        assert_eq!(pv.dir, lc.dir);
+        assert_eq!(pv.args, lc.args);
+        assert_eq!(pv.display, r#"cd "/cfg" && "/opt/basalt" --api-key "sk-a b""#);
+        assert!(!pv.used_fallback);
+    }
+
+    #[test]
+    fn preview_display_quotes() {
+        let lc = LaunchConfig {
+            exe: "a b".into(),
+            dir: Some("d\"x".into()),
+            args: vec!["".into(), "ok".into()],
+            used_fallback: false,
+        };
+        assert_eq!(render_display(&lc), r#"cd "d\"x" && "a b" "" ok"#);
+        let lc2 = LaunchConfig {
+            exe: r"C:\x\b.exe".into(),
+            dir: None,
+            args: vec![],
+            used_fallback: false,
+        };
+        assert_eq!(render_display(&lc2), "\"C:\\x\\b.exe\"");
+        assert_eq!(preview_basalt_launch(serde_json::json!({"basalt_extra_args": "--x \"a"})).unwrap().used_fallback, true);
+    }
+
+    // ==================== models dir + scan ====================
+
+    #[test]
+    fn models_dir_configured_and_default() {
+        assert_eq!(resolve_models_dir(Some("/data/models")).unwrap(), PathBuf::from("/data/models"));
+        assert_eq!(resolve_models_dir(Some("   ")), resolve_models_dir(None));
+        match dirs::download_dir() {
+            Some(d) => assert_eq!(resolve_models_dir(None).unwrap(), d.join("basalt-models")),
+            None => assert!(resolve_models_dir(None).is_err()),
+        }
+    }
+
+    #[test]
+    fn scan_models_in_roundtrip() {
+        let dir = test_dir("scan-roundtrip");
+        std::fs::write(dir.join("a.gguf"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("nested/sub")).unwrap();
+        std::fs::write(dir.join("nested/sub/b.gguf"), b"yy").unwrap();
+        let models = scan_models_in(&dir).unwrap();
+        let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "nested/sub/b"]);
+        assert_eq!(models[1].size_bytes, 2);
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn scan_is_case_insensitive() {
+        let dir = test_dir("scan-case");
+        std::fs::write(dir.join("Model.GGUF"), b"x").unwrap();
+        let models = scan_models_in(&dir).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].name, "Model");
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn scan_skips_dirs_and_non_gguf() {
+        let dir = test_dir("scan-skip");
+        std::fs::create_dir_all(dir.join("folder.gguf")).unwrap();
+        std::fs::write(dir.join("z.txt"), b"x").unwrap();
+        std::fs::write(dir.join("ok.gguf"), b"x").unwrap();
+        let models = scan_models_in(&dir).unwrap();
+        assert_eq!(models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["ok"]);
+        assert!(scan_models_in(&dir.join("missing")).unwrap().is_empty());
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn scan_recurses_depth_capped_and_skips_symlink_dirs() {
+        let dir = test_dir("scan-depth");
+        std::fs::create_dir_all(dir.join("1/2/3")).unwrap();
+        std::fs::write(dir.join("1/2/3/visible.gguf"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("1/2/3/4")).unwrap();
+        std::fs::write(dir.join("1/2/3/4/too-deep.gguf"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, dir.join("link")).unwrap();
+
+        let models = scan_models_in(&dir).unwrap();
+        let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["1/2/3/visible"]);
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn get_models_dir_reports_path() {
+        let dir = test_dir("get-dir");
+        let info = get_models_dir(Some(dir.to_string_lossy().into_owned())).unwrap();
+        assert!(info.exists);
+        assert_eq!(PathBuf::from(info.path), dir);
+        let missing = get_models_dir(Some(dir.join("nope").to_string_lossy().into_owned())).unwrap();
+        assert!(!missing.exists);
+        remove_dir(&dir);
+    }
+
+    // ==================== normalization / merge ====================
+
+    #[test]
+    fn normalize_strips_shard_suffix() {
+        assert_eq!(
+            normalize_model_key("Qwen3-30B-A3B-Q4_K_M-00001-of-00002.gguf"),
+            "qwen3-30b-a3b-q4_k_m"
+        );
+        assert_eq!(normalize_model_key("org/repo-GGUF"), "repo");
+        assert_eq!(normalize_model_key(r"a\b\X.GGUF"), "x");
+    }
+
+    #[test]
+    fn family_key_normalizes_org_tag() {
+        let tags = vec![serde_json::json!("base_model:Qwen/Qwen3-30B-A3B")];
+        assert_eq!(
+            family_key("x/Qwen3-30B-A3B-GGUF", &tags),
+            family_key("Qwen3-30B-A3B-Q4_K_M-00001-of-00002", &[])
+        );
+    }
+
+    #[test]
+    fn catalog_marks_exact_and_family() {
+        let family_local = vec![local("Qwen3-30B-A3B-Q4_K_M")];
+        let groups = build_catalog(
+            vec![(model_info("Qwen/Qwen3-30B-A3B-GGUF", 100), vec![])],
+            Some(&family_local),
+        );
+        let m = &groups[0].models[0];
+        assert!(m.downloaded);
+        assert!(!m.exact_match, "different quant is family, not exact");
+        assert_eq!(m.local_file.as_deref(), Some("Qwen3-30B-A3B-Q4_K_M.gguf"));
+        assert!(groups[0].downloaded);
+
+        let exact_local = vec![local("Qwen3-30B-A3B-GGUF")];
+        let groups = build_catalog(
+            vec![(model_info("Qwen/Qwen3-30B-A3B-GGUF", 100), vec![])],
+            Some(&exact_local),
+        );
+        assert!(groups[0].models[0].downloaded);
+        assert!(groups[0].models[0].exact_match);
+    }
+
+    #[test]
+    fn catalog_group_downloaded() {
+        let entries = vec![
+            (model_info("org/alpha", 5), vec![]),
+            (model_info("org/alpha-q4", 5), vec![]),
+        ];
+        let groups = build_catalog(entries.clone(), Some(&[local("alpha")]));
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].downloaded);
+        // Documented family limitation: one local quant marks the whole family.
+        assert!(groups[0].models.iter().all(|m| m.downloaded));
+
+        let groups = build_catalog(entries, None);
+        assert!(!groups[0].downloaded);
+        assert!(groups[0].models.iter().all(|m| !m.downloaded));
+    }
+
+    #[test]
+    fn catalog_degrades_on_scan_error() {
+        let dir = test_dir("scan-error");
+        let file = dir.join("not-a-dir.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let (local, err) = local_models_for(Some(file.to_str().unwrap()));
+        assert!(local.is_none());
+        assert!(err.is_some());
+        // Absent model dir is not an error.
+        let (local, err) = local_models_for(Some(dir.join("missing").to_str().unwrap()));
+        assert_eq!(local.unwrap().len(), 0);
+        assert!(err.is_none());
+        remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_degrades_on_scan_permission_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("scan-perm");
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("m.gguf"), b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (local, err) = local_models_for(Some(locked.to_str().unwrap()));
+        // Running as root a 0o000 dir is still readable, so either outcome is valid;
+        // the invariant is that an error is never swallowed into an empty success.
+        assert_eq!(local.is_none(), err.is_some());
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn model_sort_key_orders() {
+        let mut rows = vec![
+            ("b", false, 10u64),
+            ("a", false, 10),
+            ("B", false, 10),
+            ("z", true, 1),
+            ("y", true, 5),
+        ];
+        rows.sort_by_key(|&(name, dl, dls)| model_sort_key(dl, dls, name, name));
+        let order: Vec<&str> = rows.iter().map(|(n, _, _)| *n).collect();
+        assert_eq!(order, vec!["y", "z", "a", "B", "b"]);
+    }
+
+    #[test]
+    fn model_group_sort_orders() {
+        let entries = vec![
+            (model_info("org/beta", 500), vec![]),
+            (model_info("org/gamma", 500), vec![]),
+            (model_info("org/alpha", 5), vec![]),
+        ];
+        let groups = build_catalog(entries, Some(&[local("alpha")]));
+        let families: Vec<&str> = groups.iter().map(|g| g.family.as_str()).collect();
+        assert_eq!(families, vec!["alpha", "beta", "gamma"]);
+        // Deterministic: same input, same order.
+        let again = build_catalog(
+            vec![
+                (model_info("org/gamma", 500), vec![]),
+                (model_info("org/beta", 500), vec![]),
+                (model_info("org/alpha", 5), vec![]),
+            ],
+            Some(&[local("alpha")]),
+        );
+        assert_eq!(again.iter().map(|g| g.family.clone()).collect::<Vec<_>>(), families);
+    }
+
+    // ==================== download ====================
+
+    #[test]
+    fn download_repeat_requires_confirmation() {
+        let dir = test_dir("download-exists");
+        let existing = dir.join("m.gguf");
+        std::fs::write(&existing, b"old").unwrap();
+        assert!(ensure_download_target(&existing, false).is_err());
+        assert!(ensure_download_target(&existing, true).is_ok());
+        assert!(ensure_download_target(&dir.join("missing.gguf"), false).is_ok());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn download_finalize_error_removes_part() {
+        let dir = test_dir("download-finalize");
+        let part = dir.join("x.gguf.part");
+        std::fs::write(&part, b"partial").unwrap();
+        let target = dir.join("target-is-a-dir");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(finalize_download(&part, &target).is_err());
+        assert!(!part.exists(), ".part must be removed on finalize failure");
+        remove_dir(&dir);
+    }
+
+    // ==================== Basalt config ====================
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn init_config(dir: &Path, value: &serde_json::Value) -> PathBuf {
+        let path = dir.join("basalt_config.json");
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn config_read_write_backup() {
+        let dir = test_dir("config-rw");
+        let original = serde_json::json!({"version": 1, "server": {"port": 8080}});
+        let path = init_config(&dir, &original);
+        let original_bytes = std::fs::read(&path).unwrap();
+        let backups = Mutex::new(HashSet::new());
+        let p = path.to_string_lossy().into_owned();
+
+        let read = read_basalt_config(p.clone()).unwrap();
+        assert_eq!(read.value, original);
+        let mut edited = read.value.clone();
+        edited["server"]["port"] = serde_json::json!(9090);
+        let stamp = write_basalt_config_core(&backups, p.clone(), edited.clone(), read.stamp).unwrap();
+
+        assert_eq!(read_json(&path)["server"]["port"], serde_json::json!(9090));
+        let bak = dir.join("basalt_config.json.bak");
+        assert_eq!(std::fs::read(&bak).unwrap(), original_bytes);
+
+        // Second Save with the returned stamp and no edits passes and keeps .bak.
+        let stamp2 = write_basalt_config_core(&backups, p, edited, stamp).unwrap();
+        assert!(stamp2.size > 0);
+        assert_eq!(std::fs::read(&bak).unwrap(), original_bytes);
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn config_backup_per_path() {
+        let dir = test_dir("config-per-path");
+        let backups = Mutex::new(HashSet::new());
+        let mut paths = vec![];
+        for sub in ["a", "b"] {
+            let d = dir.join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            let path = init_config(&d, &serde_json::json!({"v": 1}));
+            let read = read_basalt_config(path.to_string_lossy().into_owned()).unwrap();
+            write_basalt_config_core(&backups, path.to_string_lossy().into_owned(), read.value, read.stamp).unwrap();
+            paths.push(d);
+        }
+        assert!(paths[0].join("basalt_config.json.bak").exists());
+        assert!(paths[1].join("basalt_config.json.bak").exists());
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn config_existing_bak_not_overwritten() {
+        let dir = test_dir("config-existing-bak");
+        let path = init_config(&dir, &serde_json::json!({"v": 1}));
+        let bak = dir.join("basalt_config.json.bak");
+        std::fs::write(&bak, b"old-backup").unwrap();
+        let backups = Mutex::new(HashSet::new());
+        let read = read_basalt_config(path.to_string_lossy().into_owned()).unwrap();
+        write_basalt_config_core(&backups, path.to_string_lossy().into_owned(), read.value, read.stamp).unwrap();
+        assert_eq!(std::fs::read(&bak).unwrap(), b"old-backup");
+        let timestamped = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .any(|n| n.starts_with("basalt_config.json.") && n.ends_with(".bak") && n != "basalt_config.json.bak");
+        assert!(timestamped, "expected a timestamped .bak next to the existing one");
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn config_write_aborts_on_mtime_change() {
+        let dir = test_dir("config-mtime");
+        let path = init_config(&dir, &serde_json::json!({"v": 1}));
+        let backups = Mutex::new(HashSet::new());
+        let read = read_basalt_config(path.to_string_lossy().into_owned()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"v": 2, "extra": true})).unwrap()).unwrap();
+        let err = write_basalt_config_core(&backups, path.to_string_lossy().into_owned(), read.value, read.stamp).unwrap_err();
+        assert!(err.contains("изменился"), "unexpected: {}", err);
+        assert_eq!(read_json(&path)["v"], serde_json::json!(2));
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn config_write_rejects_type_change() {
+        let dir = test_dir("config-types");
+        let path = init_config(&dir, &serde_json::json!({"server": {"port": 8080}}));
+        let backups = Mutex::new(HashSet::new());
+        let read = read_basalt_config(path.to_string_lossy().into_owned()).unwrap();
+        let mut edited = read.value.clone();
+        edited["server"]["port"] = serde_json::json!("8080");
+        let err = write_basalt_config_core(&backups, path.to_string_lossy().into_owned(), edited, read.stamp).unwrap_err();
+        assert!(err.contains("Тип"), "unexpected: {}", err);
+        assert_eq!(read_json(&path)["server"]["port"], serde_json::json!(8080));
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn config_write_readonly_target() {
+        let dir = test_dir("config-readonly");
+        let path = init_config(&dir, &serde_json::json!({"v": 1}));
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms.clone()).unwrap();
+        let backups = Mutex::new(HashSet::new());
+        let read = read_basalt_config(path.to_string_lossy().into_owned()).unwrap();
+        let err = write_basalt_config_core(&backups, path.to_string_lossy().into_owned(), read.value.clone(), read.stamp).unwrap_err();
+        assert!(err.contains("только для чтения"), "unexpected: {}", err);
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&path, perms);
+        assert_eq!(read_json(&path)["v"], serde_json::json!(1));
+        remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_preserves_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("config-mode");
+        let path = init_config(&dir, &serde_json::json!({"v": 1}));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let backups = Mutex::new(HashSet::new());
+        let read = read_basalt_config(path.to_string_lossy().into_owned()).unwrap();
+        write_basalt_config_core(&backups, path.to_string_lossy().into_owned(), read.value, read.stamp).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_writes_through_symlink() {
+        let dir = test_dir("config-symlink");
+        let real = dir.join("real.json");
+        std::fs::write(&real, serde_json::to_vec(&serde_json::json!({"v": 1})).unwrap()).unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let backups = Mutex::new(HashSet::new());
+        let read = read_basalt_config(link.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(PathBuf::from(&read.path), std::fs::canonicalize(&real).unwrap());
+        let mut edited = read.value.clone();
+        edited["v"] = serde_json::json!(2);
+        write_basalt_config_core(&backups, link.to_string_lossy().into_owned(), edited, read.stamp).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(read_json(&real)["v"], serde_json::json!(2));
+        assert!(dir.join("real.json.bak").exists());
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn config_windows_old_restore() {
+        let dir = test_dir("config-old-restore");
+        let path = dir.join("basalt_config.json");
+        std::fs::write(dir.join("basalt_config.json.old.1700000000"), br#"{"v": 7}"#).unwrap();
+        let read = read_basalt_config(path.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(read.value["v"], serde_json::json!(7));
+        assert!(path.exists());
+        assert!(!dir.join("basalt_config.json.old.1700000000").exists());
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn config_windows_old_collision() {
+        let dir = test_dir("config-old-collision");
+        let path = init_config(&dir, &serde_json::json!({"v": 1}));
+        std::fs::write(dir.join("basalt_config.json.old.1"), b"leftover").unwrap();
+
+        let backups = Mutex::new(HashSet::new());
+        let read = read_basalt_config(path.to_string_lossy().into_owned()).unwrap();
+        let mut edited = read.value.clone();
+        edited["v"] = serde_json::json!(2);
+        write_basalt_config_core(&backups, path.to_string_lossy().into_owned(), edited, read.stamp).unwrap();
+        assert_eq!(read_json(&path)["v"], serde_json::json!(2));
+
+        // Exercise the Windows swap directly: a leftover .old must not block it.
+        let tmp = dir.join("basalt_config.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&serde_json::json!({"v": 3})).unwrap()).unwrap();
+        two_phase_rename(&tmp, &path).unwrap();
+        assert_eq!(read_json(&path)["v"], serde_json::json!(3));
+        assert!(!tmp.exists());
+        assert!(dir.join("basalt_config.json.old.1").exists());
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn config_read_errors() {
+        let dir = test_dir("config-errors");
+        assert!(read_basalt_config("".into()).is_err());
+        let missing = dir.join("none.json");
+        assert!(read_basalt_config(missing.to_string_lossy().into_owned()).is_err());
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, b"{not json").unwrap();
+        let err = read_basalt_config(bad.to_string_lossy().into_owned()).unwrap_err();
+        assert!(err.contains("JSON"), "unexpected: {}", err);
+        remove_dir(&dir);
+    }
+
+    /// Fake process for lifecycle tests. Tokio's spawn needs a runtime context.
+    #[cfg(unix)]
+    fn fake_child(script: &str) -> Child {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+    }
+
+    #[cfg(unix)]
+    fn reap_fake(mut child: Child) -> std::process::ExitStatus {
+        for _ in 0..500 {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("fake child did not exit");
+    }
+
+    #[test]
+    fn tunnel_attempts_count_consecutive_short_sessions() {
+        let short = Duration::from_secs(5);
+        // A spawn that dies quickly is one more consecutive failure.
+        assert_eq!(tunnel_next_attempt(0, short), 1);
+        assert_eq!(tunnel_next_attempt(9, short), 10);
+        assert!(tunnel_next_attempt(TUNNEL_MAX_ATTEMPTS, short) > TUNNEL_MAX_ATTEMPTS);
+        // Only a session that stayed up resets the budget.
+        assert_eq!(
+            tunnel_next_attempt(TUNNEL_MAX_ATTEMPTS, TUNNEL_HEALTHY_SESSION),
+            1
+        );
+        assert_eq!(tunnel_next_attempt(3, TUNNEL_HEALTHY_SESSION), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_status_follows_child_not_active() {
+        // `active` stays true during backoff, but a dead ssh must not read running.
+        let mut state = TunnelState {
+            active: true,
+            child: Some(fake_child("exit 1")),
+            ..Default::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tunnel_running(&mut state) {
+            assert!(Instant::now() < deadline, "fake ssh did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state.active);
+        assert!(state.child.is_none());
+
+        // A live child is running.
+        let mut live = TunnelState {
+            active: true,
+            child: Some(fake_child("sleep 5")),
+            ..Default::default()
+        };
+        assert!(tunnel_running(&mut live));
+        if let Some(mut c) = live.child.take() {
+            let _ = c.start_kill();
+            let _ = reap_fake(c);
+        }
+    }
+
+    #[test]
+    fn tunnel_backoff_reads_restarting_and_stop_ends_it() {
+        // Backoff: supervisor alive, ssh child already reaped.
+        let mut state = TunnelState {
+            active: true,
+            ..Default::default()
+        };
+        let running = tunnel_running(&mut state);
+        assert!(!running);
+        assert_eq!(tunnel_status_line(running, state.active, 0), "restarting");
+
+        // Stop during backoff must be accepted and clear `active`; the supervisor
+        // returns on `!active` (poll loop and 1s backoff slices), so it ends here.
+        let (child, was_active) = take_tunnel_for_stop(&mut state);
+        assert!(child.is_none());
+        assert!(was_active);
+        assert!(!state.active);
+        assert_eq!(tunnel_status_line(false, state.active, 0), "stopped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn basalt_poll_cannot_steal_exit_from_monitor() {
+        let mut state = BasaltState {
+            active: true,
+            child: Some(fake_child("exit 1")),
+            ..Default::default()
+        };
+
+        // Frequent status polling must leave the child (and its exit) alone.
+        for _ in 0..20 {
+            let (active, _) = basalt_status_snapshot(&state);
+            assert!(active);
+            assert!(state.child.is_some());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // The monitor's reap sees the exit exactly once, so crash + restart survive.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = reap_basalt(&mut state) {
+                break status.expect("reap error");
+            }
+            assert!(Instant::now() < deadline, "fake basalt did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(1));
+        assert!(state.child.is_none());
+        assert!(state.active); // restart still pending
+        assert!(reap_basalt(&mut state).is_none());
+    }
+
+    #[test]
+    fn basalt_start_refused_during_backoff() {
+        // Backoff: child already gone, but a second supervisor must not start.
+        let backing_off = BasaltState {
+            active: true,
+            ..Default::default()
+        };
+        assert!(basalt_start_guard(&backing_off).is_err());
+        assert!(basalt_start_guard(&BasaltState::default()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn basalt_second_start_keeps_single_child() {
+        let mut state = BasaltState {
+            active: true,
+            child: Some(fake_child("sleep 5")),
+            ..Default::default()
+        };
+        assert!(basalt_start_guard(&state).is_err());
+        assert!(state.child.is_some(), "first child must stay the only one");
+        if let Some(mut c) = state.child.take() {
+            let _ = c.start_kill();
+            let _ = reap_fake(c);
+        }
     }
 }

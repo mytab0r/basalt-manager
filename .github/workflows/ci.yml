@@ -96,6 +96,9 @@ jobs:
       - name: Run tests (if any)
         run: npm test --if-present
 
+      - name: Status parse check
+        run: node scripts/check_status_parse.mjs
+
       - name: Rust tests
         working-directory: src-tauri
-        run: cargo test --locked --no-run
+        run: cargo test --locked
