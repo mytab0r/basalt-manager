@@ -1,6 +1,6 @@
 # Basalt Manager: статус
 
-Версия: 0.2.1. Tauri v2 desktop приложение: управление Basalt сервером (launch, health-check, авто-перезапуск), universal reverse SSH туннель, браузер моделей HuggingFace, auto-updater.
+Версия: 0.2.5. Tauri v2 desktop приложение: управление Basalt сервером (launch, health-check, авто-перезапуск), universal reverse SSH туннель, браузер моделей HuggingFace, auto-updater.
 
 ## Реализовано
 

@@ -27,4 +27,6 @@ npm-debug.log*updater-key.pem
 updater-key.pem
 .claude/*
 !.claude/skills/
+.claude/skills/*
+!.claude/skills/feature-map-audit/
 src-tauri/gen/
