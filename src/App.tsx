@@ -866,6 +866,9 @@ function App() {
   const basaltOnline = basaltStatus.status === "online";
   const basaltExternal = basaltStatus.status === "external";
   const tunnelRunning = tunnelStatus.status === "running";
+  const tunnelRestarting = tunnelStatus.status === "restarting";
+  // Backoff keeps the supervisor alive, so Stop must stay available.
+  const tunnelActive = tunnelRunning || tunnelRestarting;
 
   const statusBadge = (status: StatusInfo, running: boolean) => {
     if (status.isExternal) return <Badge variant="warning">Внешний процесс</Badge>;
@@ -876,9 +879,9 @@ function App() {
   };
 
   const tunnelBadge = (status: StatusInfo) => {
-    return status.status === "running"
-      ? <Badge variant="success">Активен</Badge>
-      : <Badge variant="neutral">Не запущен</Badge>;
+    if (status.status === "running") return <Badge variant="success">Активен</Badge>;
+    if (status.status === "restarting") return <Badge variant="warning">Перезапускается</Badge>;
+    return <Badge variant="neutral">Не запущен</Badge>;
   };
 
   // Tabs keyboard (F-8.1): Left/Right/Home/End, roving tabindex handled in render
@@ -1058,15 +1061,17 @@ function App() {
                 <div>
                   <h2 className="font-medium">Туннель</h2>
                   <p className="text-sm text-muted">
-                    {tunnelRunning
-                      ? `Активен · ${formatUptime(tunnelStatus.uptime || 0)}`
-                      : "Не запущен"}
+                    {tunnelRestarting
+                      ? "Перезапускается, ssh-хост недоступен"
+                      : tunnelRunning
+                        ? `Активен · ${formatUptime(tunnelStatus.uptime || 0)}`
+                        : "Не запущен"}
                   </p>
                 </div>
                 {tunnelBadge(tunnelStatus)}
               </div>
 
-              {tunnelRunning ? (
+              {tunnelActive ? (
                 <Button
                   onClick={runTunnelStop}
                   disabled={busyTunnelStop}
@@ -1097,12 +1102,12 @@ function App() {
                   {busyTunnelStart ? "Запуск..." : "Запустить"}
                 </Button>
               )}
-              {tunnelStatus.status !== "running" && !tunnel.ssh_host && (
+              {!tunnelActive && !tunnel.ssh_host && (
                 <p id="tunnel-no-host-hint" className="text-sm text-muted">
                   SSH-хост не настроен. Укажите его во вкладке «Настройки».
                 </p>
               )}
-              {tunnelStatus.status !== "running" && tunnel.ssh_host && (
+              {!tunnelActive && tunnel.ssh_host && (
                 <p className="text-sm text-muted">
                   Приложение видит только туннели, запущенные им. Ваш внешний туннель (через скрипт) здесь не отображается.
                 </p>
@@ -1113,7 +1118,7 @@ function App() {
             <footer className="rounded-md border border-edge bg-sunken px-3 py-2 text-xs font-mono text-muted">
               <span>Basalt: {basaltExternal ? "внешний" : basaltRunning ? (basaltOnline ? "онлайн" : "не отвечает") : "остановлен"}</span>
               {" · "}
-              <span>Туннель: {tunnelRunning ? "активен" : "не запущен"}</span>
+              <span>Туннель: {tunnelRestarting ? "перезапускается" : tunnelRunning ? "активен" : "не запущен"}</span>
               {selectedModel && (
                 <>
                   {" · "}

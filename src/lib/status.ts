@@ -1,5 +1,5 @@
 export interface StatusInfo {
-  status: "stopped" | "online" | "offline" | "running" | "external";
+  status: "stopped" | "online" | "offline" | "running" | "restarting" | "external";
   uptime?: number;
   isExternal?: boolean;
 }
@@ -12,8 +12,9 @@ export function parseBasaltStatus(s: string): StatusInfo {
   return { status: "stopped" };
 }
 
-// Tunnel: running:<s> | stopped. Never renamed to a Basalt state.
+// Tunnel: running:<s> | restarting | stopped. Never renamed to a Basalt state.
 export function parseTunnelStatus(s: string): StatusInfo {
   if (s.startsWith("running:")) return { status: "running", uptime: parseInt(s.split(":")[1]) || 0 };
+  if (s === "restarting") return { status: "restarting" };
   return { status: "stopped" };
 }

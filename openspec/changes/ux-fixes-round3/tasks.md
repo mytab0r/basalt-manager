@@ -258,3 +258,12 @@ interface AppSettings { basalt_path?: string; basalt_config_dir?: string;
       `basalt_start_refused_during_backoff`, `basalt_second_start_keeps_single_child`.
 - [x] CI: `cargo test --locked` вместо `--no-run`, шаг
       `node scripts/check_status_parse.mjs`.
+
+## Gate#2 recheck (2026-12-14, findings 1-2)
+
+- [x] TUN-03: третье состояние `restarting` (супервизор в backoff, `active=true`,
+      child нет); фронт показывает "Перезапускается" и живой Stop, Start скрыт;
+      `stop_tunnel` прерывает backoff (`take_tunnel_for_stop`); тест
+      `tunnel_backoff_reads_restarting_and_stop_ends_it`.
+- [x] SYS-03 race: stale-монитор Basalt не перезаписывает чужой child
+      (`b.child.is_some()` в guard после spawn).

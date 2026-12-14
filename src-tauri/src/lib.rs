@@ -371,7 +371,9 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
                     Ok(mut new_child) => {
                         spawn_stderr_drain(&mut new_child, Some(app_clone.clone()), restart_buffer.clone());
                         let mut b = basalt_clone.lock().unwrap();
-                        if !b.active || b.manually_stopped {
+                        // A child already there means Stop+Start raced our spawn:
+                        // kill ours and leave theirs (and its monitor) alone.
+                        if !b.active || b.manually_stopped || b.child.is_some() {
                             drop(b);
                             let _ = new_child.start_kill();
                             return;
@@ -676,11 +678,7 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
 async fn stop_tunnel(state: State<'_, AppState>) -> Result<String, String> {
     let (child, was_active) = {
         let mut guard = state.tunnel.lock().unwrap();
-        let was_active = guard.active || guard.child.is_some();
-        guard.active = false;
-        guard.started_at = None;
-        guard.launch = None;
-        (guard.child.take(), was_active)
+        take_tunnel_for_stop(&mut guard)
     }; // guard dropped before await
 
     if let Some(mut child) = child {
@@ -693,12 +691,26 @@ async fn stop_tunnel(state: State<'_, AppState>) -> Result<String, String> {
     }
 }
 
-fn tunnel_status_line(active: bool, uptime: u64) -> String {
-    if active {
+/// `running` = live child, `restarting` = supervisor alive in backoff (Stop must
+/// stay available), `stopped` = neither.
+fn tunnel_status_line(running: bool, active: bool, uptime: u64) -> String {
+    if running {
         format!("running:{}s", uptime)
+    } else if active {
+        "restarting".to_string()
     } else {
         "stopped".to_string()
     }
+}
+
+/// Clear the tunnel for Stop. Split out because the command's `State` cannot be
+/// built in tests; the supervisor exits on `active == false`.
+fn take_tunnel_for_stop(state: &mut TunnelState) -> (Option<Child>, bool) {
+    let was_active = state.active || state.child.is_some();
+    state.active = false;
+    state.started_at = None;
+    state.launch = None;
+    (state.child.take(), was_active)
 }
 
 #[tauri::command]
@@ -707,6 +719,7 @@ fn get_tunnel_status(state: State<'_, AppState>) -> Result<String, String> {
     let running = tunnel_running(&mut tunnel);
     Ok(tunnel_status_line(
         running,
+        tunnel.active,
         tunnel.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
     ))
 }
@@ -2025,9 +2038,10 @@ mod tests {
         assert_eq!(basalt_status_line(false, true, 0), "online-ext:0s");
         assert_eq!(basalt_status_line(true, false, 0), "offline:0s");
         assert_eq!(basalt_status_line(false, false, 0), "stopped");
-        // Tunnel vocabulary stays running/stopped; active covers backoff too.
-        assert_eq!(tunnel_status_line(true, 3), "running:3s");
-        assert_eq!(tunnel_status_line(false, 0), "stopped");
+        // Tunnel vocabulary: running / restarting (backoff) / stopped.
+        assert_eq!(tunnel_status_line(true, true, 3), "running:3s");
+        assert_eq!(tunnel_status_line(false, true, 0), "restarting");
+        assert_eq!(tunnel_status_line(false, false, 0), "stopped");
         // The saved launch URL wins over a stale disk config.
         let disk = serde_json::json!({"basalt_url": "http://127.0.0.1:9000/health"});
         assert_eq!(status_url(Some("http://127.0.0.1:8080/health"), &disk), "http://127.0.0.1:8080/health");
@@ -2799,6 +2813,26 @@ Host other
             let _ = c.start_kill();
             let _ = reap_fake(c);
         }
+    }
+
+    #[test]
+    fn tunnel_backoff_reads_restarting_and_stop_ends_it() {
+        // Backoff: supervisor alive, ssh child already reaped.
+        let mut state = TunnelState {
+            active: true,
+            ..Default::default()
+        };
+        let running = tunnel_running(&mut state);
+        assert!(!running);
+        assert_eq!(tunnel_status_line(running, state.active, 0), "restarting");
+
+        // Stop during backoff must be accepted and clear `active`; the supervisor
+        // returns on `!active` (poll loop and 1s backoff slices), so it ends here.
+        let (child, was_active) = take_tunnel_for_stop(&mut state);
+        assert!(child.is_none());
+        assert!(was_active);
+        assert!(!state.active);
+        assert_eq!(tunnel_status_line(false, state.active, 0), "stopped");
     }
 
     #[cfg(unix)]

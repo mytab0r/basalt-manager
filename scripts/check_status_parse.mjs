@@ -9,6 +9,8 @@ assert.deepEqual(parseBasaltStatus("stopped"), { status: "stopped" });
 
 // Tunnel keeps its own vocabulary: running must not be renamed to online.
 assert.deepEqual(parseTunnelStatus("running:12s"), { status: "running", uptime: 12 });
+// Backoff: supervisor alive, ssh dead. Distinct from stopped so Stop stays shown.
+assert.deepEqual(parseTunnelStatus("restarting"), { status: "restarting" });
 assert.deepEqual(parseTunnelStatus("stopped"), { status: "stopped" });
 
 console.log("status parse OK");
