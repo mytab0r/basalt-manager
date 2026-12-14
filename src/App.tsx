@@ -1130,6 +1130,7 @@ function App() {
   const basaltRunning = basaltStatus.status === "online" || basaltStatus.status === "offline" || basaltStatus.status === "external";
   const basaltOnline = basaltStatus.status === "online";
   const basaltExternal = basaltStatus.status === "external";
+  const manualKeyInArgs = /(^|\s)--api-key(?:=|\s)/i.test(settings.basalt_extra_args || "");
   const tunnelRunning = tunnelStatus.status === "running";
   const tunnelRestarting = tunnelStatus.status === "restarting";
   // Backoff keeps the supervisor alive, so Stop must stay available.
@@ -1692,7 +1693,11 @@ function App() {
                 className="rounded-md border border-edge bg-sunken p-2 max-h-64 overflow-auto font-mono text-xs whitespace-pre-wrap break-all"
               >
                 {logLines.length === 0 ? (
-                  <p className="text-muted">Логов пока нет</p>
+                  <p className="text-muted">
+                    {basaltExternal
+                      ? "Basalt запущен вне приложения: его stdout/stderr здесь недоступен."
+                      : "Логов пока нет"}
+                  </p>
                 ) : (
                   logLines.map((line) => (
                     <div key={line.seq}>{formatLogLine(line)}</div>
@@ -1732,7 +1737,7 @@ function App() {
               {modelsDirError && (
                 <p className="text-sm text-error" role="alert">{modelsDirError}</p>
               )}
-              {localModels.length === 0 ? (
+              {localModels.length === 0 && !modelsDirError ? (
                 <div className="rounded-md border border-edge bg-sunken p-4 text-center">
                   <p className="text-sm text-muted">
                     Скачанных моделей нет. Положите .basalt сюда:{" "}
@@ -1868,6 +1873,11 @@ function App() {
                 <p className="text-sm text-muted text-center sr-only">Загрузка списка моделей...</p>
               </div>
             ) : (
+              browseGroups.length === 0 ? (
+                <div className="rounded-md border border-edge bg-sunken p-4 text-center">
+                  <p className="text-sm text-muted">Каталог пуст: подходящих моделей Basalt не нашлось.</p>
+                </div>
+              ) : (
               <div className="flex flex-col gap-2">
                 {browseGroups.map((group) => (
                   <div key={group.family} className="rounded-md border border-edge">
@@ -1881,6 +1891,9 @@ function App() {
                         <p className="text-xs text-muted">
                           {group.models.length} вариантов · {group.downloads.toLocaleString()} загрузок
                         </p>
+                        {group.downloaded && (
+                          <Badge variant="success">Скачано</Badge>
+                        )}
                       </div>
                       <span className="text-muted text-xs shrink-0 ml-2 flex items-center gap-1">
                         {expandedGroup === group.family ? "Свернуть" : "Развернуть"}
@@ -1910,6 +1923,7 @@ function App() {
                   </div>
                 ))}
               </div>
+              )
             )}
           </div>
         )}
@@ -2194,8 +2208,14 @@ function App() {
                       disabled={!settingsLoaded}
                     />
                     <p className="text-xs text-muted">
-                      Кавычки поддерживаются: <code className="font-mono">--api-key "sk-..."</code>. Путь с пробелами берите в кавычки.
+                      Кавычки поддерживаются. Путь с пробелами берите в кавычки.
                     </p>
+                    {manualKeyInArgs && (
+                      <p className="text-sm text-warning" role="alert">
+                        В аргументах указан --api-key: ключ попадает в командную строку и виден в списке процессов.
+                        Перенесите его в поле «API-ключ». Тогда он передаётся через файл.
+                      </p>
+                    )}
                   </div>
                   <div className="flex flex-col gap-1">
                     <span className="text-sm text-muted">Команда запуска (предпросмотр)</span>
