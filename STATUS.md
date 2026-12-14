@@ -6,18 +6,19 @@
 
 ### Backend (Rust, src-tauri/src/lib.rs)
 
-- 17 Tauri команд: start_basalt, stop_basalt, get_basalt_status, start_tunnel, stop_tunnel, get_tunnel_status, browse_models, search_models, get_model_info, download_model, list_local_models, select_model, get_selected_model, check_update, get_settings, save_settings, list_ssh_hosts
-- Basalt launch из config: `basalt_path`, `basalt_config_dir`, `basalt_url` (Settings UI, вкладка «Настройки»)
+- 21 Tauri команд: start_basalt(config), preview_basalt_launch, stop_basalt, get_basalt_status, start_tunnel, stop_tunnel, get_tunnel_status, browse_models, search_models, get_model_info, download_model, list_local_models, get_models_dir, select_model, get_selected_model, check_update, get_settings, save_settings, list_ssh_hosts, read_basalt_config, write_basalt_config
+- Basalt launch из config: `basalt_path`, `basalt_config_dir`, `basalt_url`, `basalt_extra_args` (Settings UI, вкладка «Настройки»); preview и запуск считаются одним `launch_config` из одного объекта настроек; свой парсер кавычек (без shlex)
 - Health check: `get_basalt_status` делает HTTP GET на `basalt_url`, возвращает `online:<uptime>s` / `offline:0s` / `stopped`; работает для Basalt, запущенного извне
 - Auto-restart при падении: exponential backoff (1с → 60с, до 10 попыток), флаг `manually_stopped` отличает crash от ручной остановки
 - Events: `basalt-crashed`, `basalt-restarted`, `basalt-restart-failed`
 - Universal reverse SSH tunnel: `ssh -N -T -R <remote_spec>` из config (`tunnel.ssh_host`, `tunnel.ssh_port`, `tunnel.remote_spec`, `tunnel.keepalive_secs`); валидация remote_spec и порта при сохранении и запуске; supervisor перезапуска при обрыве (10 попыток, events `tunnel-restarting`, `tunnel-restart-failed`). Не привязан к 9Router — любой remote spec
 - SSH tunnel profiles: выбор хоста из `~/.ssh/config` через `list_ssh_hosts` (name/host/port/user), подстановка user@host и порта
 - Auto-updater: `check_update` + `tauri-plugin-updater`, endpoint `latest.json` в GitHub releases, pubkey в `tauri.conf.json`, `createUpdaterArtifacts: true`
-- Модели: `browse_models` (grouping по family через `base_model:` тег), `search_models` (GGUF-фильтр), `download_model` (largest GGUF из siblings, запись в `.part` → rename, event `download-progress`), `list_local_models` из `~/Downloads/basalt-models/`
+- Модели: `models_dir` (пусто = `~/Downloads/basalt-models/`) через один resolver; `browse_models` (grouping по family через `base_model:` тег + слияние с локальными файлами: `downloaded`/`exact_match`/`local_file`), `search_models` (GGUF-фильтр), `download_model` (largest GGUF из siblings, `.part` → rename, подтверждение перезаписи, event `download-progress`), `list_local_models` (рекурсивно, глубина 4, case-insensitive), `get_models_dir`
+- Конфиг Basalt: `read_basalt_config`/`write_basalt_config` — атомарная запись (tmp + sync + rename, Windows two-phase `.old`), `.bak` per path, guard по mtime/size, проверка типов листьев
 - Settings: `get_settings`/`save_settings` (merge, не replace), файл `<config_dir>/basalt-manager/config.json`, валидация tunnel-полей при сохранении
 - Системный трей: иконки running/stopped/restarting, hide-to-tray
-- Юнит-тесты в lib.rs: `validate_remote_spec`, `validate_port`, `family_key`, `parse_ssh_config`
+- Юнит-тесты в lib.rs: `validate_remote_spec`, `validate_port`, `family_key`/`normalize_model_key`, скан моделей, парсер extra-args, preview/launch, сортировка, read/write конфига, `parse_ssh_config`
 
 ### Frontend (React + TypeScript)
 

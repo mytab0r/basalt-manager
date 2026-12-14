@@ -44,10 +44,11 @@ Desktop приложение (Tauri v2) для управления Basalt се�
 
 `check_update` использует `tauri-plugin-updater`: endpoint — `https://github.com/mytab0r/basalt-manager/releases/latest/download/latest.json`, подпись проверяется pubkey из `tauri.conf.json`. Если есть обновление — скачивает и устанавливает, затем перезапускает приложение. `createUpdaterArtifacts: true` в `tauri.conf.json`, так что release workflow генерирует updater-артефакты.
 
-## Tauri команды (17)
+## Tauri команды (21)
 
 ### Process Management
-- `start_basalt()` — запустить Basalt (использует `basalt_path`, `basalt_config_dir`); авто-перезапуск при падении с exponential backoff (1с → 60с, до 10 попыток)
+- `start_basalt(config)` — запустить Basalt из переданного объекта настроек (тот же, что у `preview_basalt_launch`); использует `basalt_path`, `basalt_config_dir`, `basalt_extra_args`; авто-перезапуск при падении с exponential backoff (1с → 60с, до 10 попыток)
+- `preview_basalt_launch(config)` — `LaunchPreview { exe, dir, args, display, used_fallback }` из того же `launch_config`; `display` рендерит бэкенд
 - `stop_basalt()` — остановить (manual stop, без авто-перезапуска)
 - `get_basalt_status()` — health check → `online:<uptime>s` / `offline:0s` / `stopped`
 
@@ -57,13 +58,18 @@ Desktop приложение (Tauri v2) для управления Basalt се�
 - `get_tunnel_status()` — `running:<uptime>s` / `stopped`
 
 ### Model Management
-- `browse_models(limit?)` — популярные GGUF-модели HuggingFace, сгруппированные по family (базовой модели)
+- `browse_models(limit?, models_dir?)` — популярные GGUF-модели HuggingFace, сгруппированные по family; записи сверяются с локальными файлами (`downloaded`, `exact_match`, `local_file`); ошибка скана не валит каталог (`local_scan_error`)
 - `search_models(query, limit?)` — поиск моделей (фильтр GGUF, т.к. Basalt работает на llama.cpp)
 - `get_model_info(model_id)` — информация о модели
-- `download_model(model_id)` — скачать GGUF: выбирает largest файл из siblings репо, пишет в `.part` и переименовывает по успеху; прогресс через event
-- `list_local_models()` — локальные `.gguf` из `~/Downloads/basalt-models/`
+- `download_model(model_id, models_dir?, overwrite)` — скачать GGUF: выбирает largest файл из siblings репо, пишет в `.part` и переименовывает по успеху; существующий файл без `overwrite` возвращает `Файл уже есть: <path>`; прогресс через event
+- `list_local_models(models_dir?)` — локальные `.gguf` рекурсивно (глубина 4, case-insensitive) из настроенной папки или `~/Downloads/basalt-models/`
+- `get_models_dir(models_dir?)` — фактический путь и `exists`
 - `select_model(model_id)` — выбрать активную модель
 - `get_selected_model()` — текущая выбранная модель
+
+### Basalt config file
+- `read_basalt_config(path)` — `{ path, value, stamp }`; восстанавливает `<path>.old.*` после сбоя Windows-записи
+- `write_basalt_config(path, value, stamp)` — атомарная запись (`tmp` + `sync_all` + `rename`), `.bak` per path, guard по mtime/size, проверка типов; возвращает новый `stamp`
 
 ### Settings
 - `get_settings()` — весь config.json
