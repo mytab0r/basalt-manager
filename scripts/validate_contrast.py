@@ -4,6 +4,9 @@
 Resolves token aliases (incl. {../cross-file} and dark-mode overrides) and checks the
 essential foreground/background pairs against WCAG 2.2 minimums, in BOTH light and dark.
 
+Note: this script takes a single token file, never a directory
+(pass tokens/colors.json or no argument).
+
 Usage:
   python3 scripts/validate_contrast.py
   python3 scripts/validate_contrast.py --aaa            # also report 7:1 (AAA) for body text
@@ -23,9 +26,26 @@ PAIRS = [
     ("semantic.text.primary",   "semantic.surface.page", 4.5, "body text on page"),
     ("semantic.text.primary",   "semantic.surface.card", 4.5, "body text on card"),
     ("semantic.text.secondary", "semantic.surface.page", 4.5, "secondary text on page"),
+    ("semantic.text.secondary", "semantic.surface.card", 4.5, "secondary text on card"),
     ("semantic.text.link",      "semantic.surface.page", 4.5, "link on page"),
+    ("semantic.text.link",      "semantic.surface.card", 4.5, "link on card"),
     ("semantic.text.on-action", "semantic.action.primary", 4.5, "text on primary action"),
-    ("semantic.border.strong",  "semantic.surface.page", 3.0, "essential control border (WCAG 1.4.11)"),
+    ("semantic.border.strong",  "semantic.surface.page", 3.0, "essential control border on page (WCAG 1.4.11)"),
+    ("semantic.border.strong",  "semantic.surface.card", 3.0, "essential control border on card (WCAG 1.4.11)"),
+    ("semantic.feedback.error-text",   "semantic.feedback.error-bg", 4.5, "feedback error text on error bg"),
+    ("semantic.feedback.error-text",   "semantic.surface.page", 4.5, "feedback error text on page"),
+    ("semantic.feedback.warning-text", "semantic.feedback.warning-bg", 4.5, "feedback warning text on warning bg"),
+    ("semantic.feedback.warning-text", "semantic.surface.page", 4.5, "feedback warning text on page"),
+    ("semantic.feedback.success-text", "semantic.feedback.success-bg", 4.5, "feedback success text on success bg"),
+    ("semantic.feedback.success-text", "semantic.surface.page", 4.5, "feedback success text on page"),
+    ("semantic.feedback.info-text",    "semantic.feedback.info-bg", 4.5, "feedback info text on info bg"),
+    ("semantic.feedback.info-text",    "semantic.surface.page", 4.5, "feedback info text on page"),
+]
+
+# Required only in dark mode (light tertiary stays advisory).
+DARK_PAIRS = [
+    ("semantic.text.tertiary", "semantic.surface.page", 4.5, "tertiary text on page (dark)"),
+    ("semantic.text.tertiary", "semantic.surface.card", 4.5, "tertiary text on card (dark)"),
 ]
 
 # ADVISORY pairs: intentionally de-emphasized text/decoration. Reported, not failed:
@@ -42,7 +62,10 @@ ADVISORY = [
 
 
 def parse_hex(h):
-    h = h.strip().lstrip("#")
+    h = h.strip()
+    if h.startswith("rgba(") or h.startswith("rgb("):
+        return tuple(int(float(x)) for x in h[h.index("(") + 1 : h.index(")")].split(",")[:3])
+    h = h.lstrip("#")
     if len(h) == 3:
         h = "".join(c * 2 for c in h)
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
@@ -85,7 +108,7 @@ def _resolve_value(data, val, depth=0):
             return None
         val = node["$value"]
         seen += 1
-    return val if isinstance(val, str) and val.startswith("#") else None
+    return val if isinstance(val, str) and val.startswith(("#", "rgb")) else None
 
 
 def resolve(data, dotted, overrides=None):
@@ -135,17 +158,20 @@ def main(argv):
     if not source.exists():
         print(f"ERROR: {source} not found")
         return 1
+    if source.is_dir():
+        print(f"ERROR: {source} is a directory; pass a token file such as {COLORS}")
+        return 1
     print(f"Source: {source}")
     data = json.loads(source.read_text(encoding="utf-8"))
     dark = data.get("dark") if isinstance(data.get("dark"), dict) else None
     fails = []
     fails += check(data, None, "LIGHT", PAIRS, aaa, True)
     if dark:
-        fails += check(data, dark, "DARK", PAIRS, aaa, True)
-    # advisory (never fails the build)
+        fails += check(data, dark, "DARK", PAIRS + DARK_PAIRS, aaa, True)
+    # advisory (never fails the build); dark tertiary is required above
     check(data, None, "LIGHT", ADVISORY, aaa, False)
     if dark:
-        check(data, dark, "DARK", ADVISORY, aaa, False)
+        check(data, dark, "DARK", [p for p in ADVISORY if p[0] != "semantic.text.tertiary"], aaa, False)
     if not dark:
         print("\n(no dark section found; skipping dark checks)")
     print()

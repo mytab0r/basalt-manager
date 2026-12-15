@@ -29,8 +29,6 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -45,6 +43,36 @@ jobs:
 
       - name: Build frontend (Vite)
         run: npm run build
+
+      - name: Cargo check
+        working-directory: src-tauri
+        run: cargo check --locked
+
+  windows-check:
+    name: Check (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install frontend deps
+        run: npm ci
+
+      - name: Build frontend (Vite)
+        run: npm run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
 
       - name: Cargo check
         working-directory: src-tauri
@@ -97,10 +125,16 @@ jobs:
         run: npm test --if-present
 
       - name: Status parse check
-        run: node scripts/check_status_parse.mjs
+        run: node --experimental-strip-types scripts/check_status_parse.mjs
+
+      - name: Logs merge check
+        run: node --experimental-strip-types scripts/check_logs_merge.mjs
+
+      - name: Settings groups check
+        run: node --experimental-strip-types scripts/check_settings_groups.mjs
 
       - name: Basalt schema check
-        run: node scripts/check_basalt_schema.mjs
+        run: node --experimental-strip-types scripts/check_basalt_schema.mjs
 
       - name: Config helpers check
         run: node --experimental-strip-types scripts/check_config_helpers.mjs

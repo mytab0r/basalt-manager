@@ -8,11 +8,11 @@ const badgeVariants = cva(
     variants: {
       variant: {
         success:
-          "bg-feedback-success-bg text-feedback-success-text border border-feedback-success-border",
+          "bg-fb-success-bg text-fb-success-text border border-fb-success-border",
         warning:
-          "bg-feedback-warning-bg text-feedback-warning-text border border-feedback-warning-border",
+          "bg-fb-warning-bg text-fb-warning-text border border-fb-warning-border",
         danger:
-          "bg-feedback-error-bg text-feedback-error-text border border-feedback-error-border",
+          "bg-fb-error-bg text-fb-error-text border border-fb-error-border",
         neutral: "bg-sunken text-muted border border-edge",
       },
     },

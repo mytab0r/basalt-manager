@@ -49,6 +49,16 @@
     }
   },
 
+  "dark": {
+    "elevation": {
+      "sm":  { "$type": "shadow", "$value": "none", "$description": "Dark theme: flat surfaces, no elevation shadow" },
+      "md":  { "$type": "shadow", "$value": "none" },
+      "lg":  { "$type": "shadow", "$value": "none" },
+      "xl":  { "$type": "shadow", "$value": "none" },
+      "2xl": { "$type": "shadow", "$value": "none" }
+    }
+  },
+
   "inner": {
     "sm": {
       "$type": "shadow",

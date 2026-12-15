@@ -12,13 +12,13 @@ const buttonVariants = cva(
         destructive:
           "bg-danger text-on-danger hover:bg-danger-hover active:bg-danger",
         secondary:
-          "border border-edge bg-transparent text-ink hover:bg-sunken",
+          "border border-strong bg-transparent text-ink hover:bg-sunken",
         ghost: "text-ink hover:bg-sunken",
       },
       size: {
-        default: "h-10 px-4 py-2",
-        sm: "h-9 px-3",
-        icon: "h-10 w-10",
+        default: "h-control-md px-3",
+        sm: "h-control-sm px-3",
+        icon: "h-control-md w-control-md",
       },
     },
     defaultVariants: {
