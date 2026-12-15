@@ -13,14 +13,61 @@
   --color-accent-hover: var(--color-action-primary-hover);
   --color-danger: var(--color-action-destructive);
   --color-danger-hover: var(--color-action-destructive-hover);
-  --color-success: var(--color-feedback-success-icon);
-  --color-warning: var(--color-feedback-warning-icon);
-  --color-error: var(--color-feedback-error-icon);
-  --color-info: var(--color-feedback-info-icon);
+  --color-strong: var(--color-border-strong);
+  --color-success: var(--color-feedback-success-text);
+  --color-warning: var(--color-feedback-warning-text);
+  --color-error: var(--color-feedback-error-text);
+  --color-info: var(--color-feedback-info-text);
+  --color-fb-success-bg: var(--color-feedback-success-bg);
+  --color-fb-success-text: var(--color-feedback-success-text);
+  --color-fb-success-border: var(--color-feedback-success-border);
+  --color-fb-warning-bg: var(--color-feedback-warning-bg);
+  --color-fb-warning-text: var(--color-feedback-warning-text);
+  --color-fb-warning-border: var(--color-feedback-warning-border);
+  --color-fb-error-bg: var(--color-feedback-error-bg);
+  --color-fb-error-text: var(--color-feedback-error-text);
+  --color-fb-error-border: var(--color-feedback-error-border);
+  --color-fb-info-bg: var(--color-feedback-info-bg);
+  --color-fb-info-text: var(--color-feedback-info-text);
+  --color-fb-info-border: var(--color-feedback-info-border);
   --color-on-accent: var(--color-text-on-action);
   --color-on-danger: var(--color-button-destructive-text);
   --color-tooltip-bg: var(--color-surface-sunken);
   --color-tooltip-text: var(--color-text-primary);
+}
+
+@utility h-control-md {
+  height: var(--size-control-md);
+}
+@utility h-control-sm {
+  height: var(--size-control-sm);
+}
+@utility w-control-md {
+  width: var(--size-control-md);
+}
+@utility p-card {
+  padding: var(--space-card-padding);
+}
+@utility p-card-lg {
+  padding: var(--space-card-padding-lg);
+}
+@utility p-card-sm {
+  padding: var(--space-card-padding-sm);
+}
+@utility gap-card {
+  gap: var(--space-card-gap);
+}
+@utility gap-section {
+  gap: var(--space-section-gap);
+}
+@utility px-page {
+  padding-inline: var(--space-page-inline-padding);
+}
+@utility px-page-lg {
+  padding-inline: var(--space-page-inline-padding-lg);
+}
+@utility rounded-card {
+  border-radius: var(--radius-card);
 }
 
 @layer base {

@@ -1,12 +1,13 @@
 # Feature Map: Basalt Manager
 
 Инвентарь видимых пользователю возможностей. Источники: `src/App.tsx` (UI),
-`src-tauri/src/lib.rs` (бэкенд-команды и события), `openspec/specs/**` через
-spec-delta в `openspec/changes/*/specs/*/spec.md`, `README.md`.
+`src/lib/*` (helper'ы), `src-tauri/src/lib.rs` (бэкенд-команды, события,
+SettingsStore), `openspec/specs/**`, `openspec/changes/round6-robust-ui/specs/*/spec.md`,
+`README.md`. Номера строк не фиксируются, ссылки на файлы и функции.
 
-Версия приложения: 0.2.4 (`src-tauri/tauri.conf.json`). README упоминает 0.2.1 (устарело).
+Версия приложения: 0.2.8 (round6-robust-ui). README может упоминать старую версию.
 
-Обозначения состояний: L=loading, E=empty, ERR=error, N=none (нет специального состояния).
+Обозначения состояний: L=loading, E=empty, ERR=error, N=нет специального состояния.
 
 ---
 
@@ -14,13 +15,14 @@ spec-delta в `openspec/changes/*/specs/*/spec.md`, `README.md`.
 
 | id | RU имя | Ценность для юзера | Точка входа | Входные данные | Состояния | Известные лимиты | Ссылка на spec |
 |----|--------|--------------------|-------------|----------------|-----------|------------------|----------------|
-| S-01 | Запустить Basalt | Поднять сервер из UI одной кнопкой | App.tsx:640-652 (handler), 1009-1023 (кнопка); lib.rs:155 (`start_basalt`) | объект настроек из формы (не с диска): `basalt_path`, `basalt_config_dir`, `basalt_config_file`, `basalt_api_key`, `basalt_env_path`, `basalt_extra_args` | L (busyBasaltStart; Start disabled, пока preview pending), ERR (тост) | Путь пустой = `basalt-server` из PATH; effective config: explicit `basalt_config_file` > ручной `--config` в extra args > `<basalt_config_dir>/basalt_config.json`; при effective config `--model`/`--alias` в extra args отклоняются; при непустом `basalt_api_key` ключ передаётся через `--api-key-file <config>/basalt-manager/run/api-key.<pid>`, значение поля никогда не в argv; `basalt_env_path` склеивается с PATH (разделитель ОС); если health-check уже отвечает, запуск отклоняется | REQ-basalt-001, REQ-basalt-003, REQ-basalt-007 |
-| S-02 | Остановить Basalt | Остановить сервер; manual stop не перезапускается | App.tsx:706-721, handler 391-402; lib.rs:300 (`stop_basalt`) | нет (PID из state) | L (busyBasaltStop), ERR (тост) | Для внешнего процесса кнопка disabled с подсказкой (App.tsx:737-741) | REQ-basalt-007 |
-| S-03 | Статус Basalt (health check) | Видеть, отвечает ли сервер, и кто его запустил | App.tsx:354-365 (poll 3с); lib.rs:377-382 (`get_basalt_status`) | `basalt_url` из config | N (статус всегда есть), poll каждые 3с | Различает 4 состояния: online (spawned+health), offline (spawned, не отвечает), external (health без spawned), stopped; uptime для external недоступен; URL health-check берётся с диска, а Start из переданных настроек: при несохранённом `basalt_url` "не отвечает"/"остановлен" (F3) | REQ-basalt-007 |
-| S-04 | Авто-перезапуск Basalt при падении | Сервер сам поднимается после краша | lib.rs:209-294 (background task); события App.tsx:271-279 | exe/args/dir, захваченные при старте | N (фоновый), ERR (событие `basalt-restart-failed`) | Exponential backoff 1с..60с, до 10 попыток; manual stop не рестартует; restart_count сбрасывается | REQ-basalt-001, REQ-basalt-003 |
-| S-05 | Показ выбранной модели | Видеть, какая модель активна, и как её передать | App.tsx, footer | `selected_model` из config | E (нет выбранной модели: блок скрыт) | `--model` автоматически НЕ передаётся; при effective config `--model` в extra args отклоняется, подсказка Server: "Модели задаются в конфиге Basalt: <path>" | REQ-basalt-002 |
-| S-06 | Итоговая строка статуса (footer) | Одна строка со сводкой Basalt/Туннель/Модель | App.tsx | производные статусы | N | Сводка, не интерактивна | нет spec |
-| S-07 | Панель логов процессов | Видеть stdout/stderr Basalt и ssh из UI | App.tsx (region "Лог процессов"); lib.rs `get_logs`/`clear_logs` | polling 1с | L, E ("Логов пока нет"), ERR | Ring buffer 2000 строк `{seq, source, stream, text}`; redaction секретов (литерал >=6, raw и percent-encoded, `--api-key*` -> `[REDACTED]`); clear не сбрасывает seq; `aria-live=off` | REQ-basalt-020 |
+| S-01 | Запустить Basalt | Поднять сервер из UI одной кнопкой | `App.tsx` (start handler/кнопка); `lib.rs` `start_basalt` | объект настроек формы + эффективный ключ из SettingsStore (payload с `apiKeyInput`, если введён) | L (busyBasaltStart, Start disabled), ERR (тост с текстом) | Путь пустой = `basalt-server` из PATH; effective config: `basalt_config_file` > ручной `--config` в extra args > default в config_dir; `--model`/`--alias` при effective config отклоняются; ключ через `--api-key-file <config>/basalt-manager/run/api-key.<pid>` (0600), не в argv; `basalt_env_path` склеивается с PATH; если health-check уже отвечает, запуск отклоняется; дочерний процесс на Windows без окна консоли (`CREATE_NO_WINDOW`) | REQ-basalt-001, 003, 007, 024, 025 |
+| S-02 | Остановить Basalt | Остановить сервер; manual stop не перезапускается | `App.tsx` (stop handler); `lib.rs` `stop_basalt` | PID из BasaltState | L (busyBasaltStop), ERR (тост) | Для внешнего процесса кнопка disabled с подсказкой; ключ per-PID удаляется | REQ-basalt-007 |
+| S-03 | Статус Basalt (подробный) | Видеть состояние, PID, uptime, модель, last_error | `App.tsx` (адаптивный poll 1с в переходных / 3с иначе); `lib.rs` `get_server_info`, compatibility `get_basalt_status` | `basalt_url` из SettingsStore/формы, health check, selected_model | L (проверка), N (state всегда), ERR (last_error) | JSON `get_server_info`: `state` running/external/offline/stopped, `spawned`, `external`, `health_ok`, `pid`, `uptime_secs`, `url`, `selected_model`, `logs_available`, `last_error`; running=spawned+health, offline=spawned без health, external=health без spawned, stopped иначе; для external logs_available=false | REQ-basalt-007, 026 |
+| S-04 | Авто-перезапуск Basalt при падении | Сервер сам поднимается после краша | `lib.rs` monitor task; события в `App.tsx` | exe/args/dir из старта | N (фоновый), ERR (`basalt-restart-failed`), `basalt-crashed`/`basalt-restarted` | Exponential backoff 1..60с, до 10 попыток; manual stop не рестартует; события пишутся в app-лог; Windows без окна консоли | REQ-basalt-001, 003, 025 |
+| S-05 | Выбранная модель | Видеть активную модель | `App.tsx` Server-карточка и статус-строка | `selected_model` из SettingsStore | E (скрыто/нет модели) | `--model` автоматически не передаётся; select_model хранится в SettingsStore и сохраняется при save_settings | REQ-basalt-002, 023 |
+| S-06 | Итоговая строка статуса (footer/status bar) | Постоянная сводка Basalt/Туннель/Модель/доступ к логам | `App.tsx` (вне scrollable main, на всех вкладках) | get_server_info + get_tunnel_state | N | Показывает Basalt (онлайн/внешний/не отвечает/остановлен, PID/uptime, ошибка last_error), туннель (подключение/запущен/перезапуск через Nс попытка X/ошибка/остановлен), модель; кнопка «Логи» | REQ-ui-004, 005 |
+| S-07 | Ящик логов процессов | Видеть live stdout/stderr Basalt, ssh и app-события с любой вкладки | `App.tsx` drawer по кнопке «Логи»; `lib.rs` `get_logs`/`clear_logs` | всегда активный poll 1с (не зависит от вкладки), cursor by seq | L, E («Логов пока нет» / внешний Basalt: stdout/stderr недоступен), ERR (logsError + Повторить) | Ring 2000 уникальных `{id, seq, source, stream, text, count}`; source: basalt/ssh/app; отображение `[Basalt/SSH/Приложение]`, copy в том же виде; повтор подряд идущих одинаковых строк после redaction -> count и `(повтор x N)`; merge по id, key=id, trim по seq; redaction секретов до сравнения; clear не сбрасывает seq; dialog с focus trap/Escape/focus return, автоскролл только у низа, `aria-live=off` | REQ-basalt-020, REQ-ui-001 |
+| S-08 | Windows без окна консоли | Дочерние процессы не открывают системное окно | `lib.rs` helper `hide_console_window`/`creation_flags` | `CREATE_NO_WINDOW` 0x08000000 | N | Применяется ко всем spawn: Basalt start/restart, ssh start/restart; Unix no-op; stdout/stderr piped | REQ-basalt-025, REQ-tunnel-010 |
 
 ---
 
@@ -28,53 +30,60 @@ spec-delta в `openspec/changes/*/specs/*/spec.md`, `README.md`.
 
 | id | RU имя | Ценность для юзера | Точка входа | Входные данные | Состояния | Известные лимиты | Ссылка на spec |
 |----|--------|--------------------|-------------|----------------|-----------|------------------|----------------|
-| M-01 | Список скачанных моделей | Видеть локальные `.basalt` файлы и их размер | App.tsx; lib.rs (`list_local_models`) | `models_dir` (default `~/Downloads/basalt-models`) | ERR (modelsDirError role=alert); E (empty state с путём, notice: старые .gguf игнорируются); L отсутствует (A04) | Рекурсивный скан `.basalt`, case-insensitive; перед сканом `recover_old_downloads` (`.old.<nanos>` восстановление); `selected_model` не очищается при смене расширения; при сбое загрузки остаются данные прошлой папки (A05) | REQ-basalt-004, REQ-basalt-011 |
-| M-02 | Выбрать модель | Отметить модель активной для запуска | App.tsx:841-854, handler 465-476; lib.rs:1000 (`select_model`), 1009 (`get_selected_model`) | `model_id` (имя) | L (busySelectModel), ERR (тост) | Выбор только пишет `selected_model` в config; модель сама не передаётся в запуск (см. S-05) | REQ-basalt-002 |
-| M-03 | Браузер моделей | Искать модель по каталогу, не по ID | App.tsx; lib.rs `browse_models(limit, modelsDir)` | HF API тег `basalt` (`filter=basalt`), `pipeline_tag` не обязателен, лимит 100, `modelsDir` | L (skeleton), ERR (inline + retry, `parse_hf_models_response`: non-2xx/parse -> Err), E | Группировка по family (`family_key` снимает quant-суффикс с якорем конца); поля `downloaded`/`exact_match`/`local_file`, badge и тултип; `local_scan_error` деградирует без падения | REQ-basalt-012, REQ-basalt-013, REQ-basalt-014 |
-| M-04 | Поиск моделей | Найти модель по строке запроса | App.tsx; lib.rs `search_models(query, limit?)` | строка запроса | L (busySearch), E (нет результатов), ERR (тост) | Фильтр `basalt`; лимит 20; ответ через `parse_hf_models_response` (non-2xx/invalid JSON -> Err); пустой запрос не шлётся | REQ-basalt-018 |
-| M-05 | Скачать модель | Получить `.basalt` файл в локальную папку | App.tsx; lib.rs `list_model_files` + `download_model` | `model_id`, `rfilename` (picker из `list_model_files`), `modelsDir`, `overwrite` | L (busyDownloadId), ERR (тост), E ("В репозитории нет .basalt файлов") | Picker: radiogroup, roving tabindex, стрелки/Home/End, stale guard `{modelId, requestSeq}`, Download disabled без выбора; Escape в любом состоянии закрывает и возвращает фокус на Download; allowlist-валидация `model_id`/`rfilename` до сети, точное совпадение с sibling до старта; отмена и resume не реализованы, `.part` удаляется при ошибке потока; атомарная финализация `<dest>.old.<nanos>` + `recover_old_downloads`; коллизия basename -> confirm и `overwrite:true` | REQ-basalt-016 |
-| M-06 | Прогресс скачивания | Видеть проценты и размер | App.tsx; lib.rs (`download-progress`) | событие `download-progress` | L (progressbar), E (total=0, размер неизвестен) | total может быть 0 (size-less siblings получают 0, отсортированы в конец); финальное событие percent=100 с file_name (REQ-016) | нет spec |
-| M-07 | Информация о модели | Детали одного репозитория | lib.rs `get_model_info` | `model_id` | ERR (в команде) | НЕ вызвана из фронтенда; бэкенд-возможность без UI | нет spec |
+| M-01 | Список скачанных моделей | Видеть локальные `.basalt` файлы и размер | `App.tsx`; `lib.rs` `list_local_models` | `models_dir` из SettingsStore | ERR (modelsDirError); E (empty state с путём, `.gguf` игнорируются); L | Рекурсивный скан до 4, case-insensitive; `recover_old_downloads`; badge «Скачано» | REQ-basalt-004, 011 |
+| M-02 | Выбрать модель | Отметить модель активной | `App.tsx`; `lib.rs` `select_model`/`get_selected_model` (через SettingsStore под тем же Mutex) | `model_id` | L (busySelectModel), ERR (тост) | Пишет `selected_model` в store/config без потери при save_settings; при migration_error select возвращает Err до исправления настроек | REQ-basalt-002, 023 |
+| M-03 | Браузер моделей | Искать модель по каталогу | `App.tsx`; `lib.rs` `browse_models(limit, modelsDir)` | HF API тег `basalt`, лимит 100 | L (skeleton), ERR (inline + retry), E (пустой каталог) | Группировка family; `downloaded`/`exact_match`/`local_file`; `local_scan_error` деградирует | REQ-basalt-012, 013, 014 |
+| M-04 | Поиск моделей | Найти модель по строке | `App.tsx`; `lib.rs` `search_models` | строка запроса | L (busySearch), E (нет результатов), ERR (тост) | Фильтр `basalt`, лимит 20, non-2xx/parse -> Err, пустой запрос не шлётся | REQ-basalt-018 |
+| M-05 | Скачать модель | Получить `.basalt` файл | `App.tsx`; `lib.rs` `list_model_files` + `download_model` | `model_id`, `rfilename`, `modelsDir`, `overwrite` | L (busyDownloadId), ERR (тост), E (нет .basalt файлов) | Picker radiogroup, roving/стрелки/Home/End, Escape возвращает фокус; allowlist до сети; без отмены/resume; атомарная финализация `.old.<nanos>` + recovery; коллизия basename -> confirm | REQ-basalt-016 |
+| M-06 | Прогресс скачивания | Видеть проценты/размер | `App.tsx`; `lib.rs` `download-progress` | событие | L (progressbar), E (total=0) | Финальное событие percent=100 с file_name | нет spec |
+| M-07 | Информация о модели | Детали репозитория | `lib.rs` `get_model_info` | `model_id` | ERR (в команде) | Без UI | нет spec |
 
 ---
 
-## Группа: Settings: Basalt
+## Группа: Settings (5 под-вкладок)
+
+Внутри вкладки Settings: под-вкладки Запуск, Туннель, Конфиг Basalt, Модели,
+Дополнительно (`src/lib/settingsGroups.ts`). Один sticky Save; dirty по группе
+и общий; ошибка на под-вкладке, при Save переход к первой ошибке и фокус;
+уникальные id/aria, roving tabindex, стрелки/Home/End, flex-wrap на 280px;
+draft сохраняется при переключении. Поля-группы: start / tunnel / config /
+models / advanced.
 
 | id | RU имя | Ценность для юзера | Точка входа | Входные данные | Состояния | Известные лимиты | Ссылка на spec |
 |----|--------|--------------------|-------------|----------------|-----------|------------------|----------------|
-| ST-01 | Путь к исполняемому файлу | Указать кастомный бинарь Basalt | App.tsx:997-1003 | строка | N (disabled до загрузки) | Пустое = `basalt-server` из PATH | REQ-basalt-001 |
-| ST-02 | Папка с конфигом (working directory) | Указать рабочую папку запуска | App.tsx:1014-1036 (picker через `@tauri-apps/plugin-dialog`) | строка пути | N (disabled до загрузки) | Пустое = working directory не выставляется; тултип больше не обещает, что рядом ищутся модели | REQ-basalt-001 |
-| ST-03 | URL health check | Указать, где проверять живость сервера | App.tsx:1047-1052 | строка URL | N (disabled до загрузки) | Бэкенд-валидация SSRF: только localhost/private ranges, http/https, без userinfo | REQ-basalt-007 |
-| ST-04 | Дополнительные аргументы запуска | Передать флаги llama.cpp | App.tsx:1063-1069 | строка | N (disabled до загрузки) | Кавычки поддерживаются, незакрытая кавычка -> fallback `split_whitespace` с предупреждением; пустое = дефолты сервера | REQ-basalt-003 |
-| ST-05 | Загрузка настроек | Прочитать текущий config | App.tsx:236-258; lib.rs:1090 (`get_settings`) | config.json | L (settingsLoaded=false), ERR (inline + retry) | config.json по пути `dirs::config_dir()/basalt-manager/config.json`; битый JSON читается как `{}` | REQ-basalt-005 |
-| ST-06 | Сохранение настроек | Записать config без потери | App.tsx:506-549; lib.rs:1095 (`save_settings`) | merge полей | L (busySave), ERR (тост), dirty-индикатор (App.tsx:492-497, 1170-1172) | Merge, не replace; форма шлёт весь config и не должна отправлять `selected_model` (F-03: Save откатывает свежий `selected_model`); пустые строки пишутся как есть; битый файл бэкапится в `config.json.bak` + событие `config-corrupted` | REQ-basalt-005 |
-| ST-07 | Предпросмотр команды запуска | Видеть точную команду до нажатия Start | App.tsx (effect + render); lib.rs `preview_basalt_launch`/`launch_config` | exe/dir/args из формы | L (pending), ERR (`role=alert`), warning `used_fallback`; debounce 250 мс, sequence guard | Поля `LaunchPreview`: `redacted` (маска `--api-key*` в display/args), `effective_config`, `ignored_manual_flags`; ошибка `--model`/`--alias` при effective config -> `role=alert`, Start disabled; api-key не логируется | REQ-basalt-008 |
-| ST-08 | Обзор исполняемого файла | Выбрать exe диалогом | App.tsx:1316-1333 (кнопка у `basalt_path`) | picker | N | Фильтр `exe` по `navigator.userAgent` (Windows) | REQ-basalt-009 |
-| ST-09 | Папка моделей | Задать папку моделей | App.tsx:1369-1402; lib.rs:1103-1120 (`resolve_models_dir`) | строка + picker + тултип | N (default `download_dir()/basalt-models`) | Смена значения перезагружает Models на каждый символ (A03) | REQ-basalt-011 |
-| ST-10 | Панель конфига Basalt | Читать и править `basalt_config.json` из UI | App.tsx; lib.rs `read_basalt_config`/`write_basalt_config` | effective config (explicit `basalt_config_file` > manual `--config` > default файл); сессионный выбор override только панели | L (загрузка), E (empty state), ERR | Полная схема из вендоренной `src/data/basalt_config.schema.json`: 370 путей/208 имён (пустой конфиг; N моделей -> 206+164*N); enum Listbox typed, anyOf/multi-type правила, array textarea JSON, const `version=2` readonly; RU_HINTS 30; 7 no-description строк; `//`-комментарии -> warning (строгий JSON); CLI-only параметры предупреждаются; `isSecretKey` по точному имени; секреты маска; dirty; Save + `.bak`/mtime/read-only/symlink/`.old`/permissions 0600 Unix | REQ-basalt-010, REQ-basalt-015 |
-| ST-11 | Свой парсер аргументов | Аргументы с кавычками и пробелами | lib.rs `parse_extra_args` | extra_args строка | N | Кавычки, backslash, `#`, одинарная кавычка обычна, `""` -> пустой токен; незакрытая кавычка -> fallback `split_whitespace` с предупреждением; при explicit config и непустом `basalt_api_key` ручные `--config*`/`--api-key*` токены вырезаются (`ignored_manual_flags`) | REQ-basalt-003 |
-| ST-12 | Явный файл конфига Basalt | Указать `basalt_config.json` полем, вне extra args | App.tsx (Input + json picker) | `basalt_config_file` | N (disabled до загрузки) | Побеждает ручной `--config` и default; при непустом поле ручной `--config*` в extra args игнорируется | REQ-basalt-008 |
-| ST-13 | API-ключ | Ключ Basalt без утечки в process list | App.tsx (password + показать/скрыть, `aria-pressed`) | `basalt_api_key` | N | Непустое значение всегда даёт `--api-key-file <config>/basalt-manager/run/api-key.<pid>`; значение никогда не в argv; ручной `--api-key*` игнорируется с предупреждением; файл 0600, cleanup Stop/spawn error/exhaustion/quit, stale >24ч по dead pid | REQ-basalt-019 |
-| ST-14 | PATH-префикс запуска | Добавить пути к окружению Basalt | App.tsx (Input + folder picker) | `basalt_env_path` | N | Склейка с системным PATH (configured части первыми), разделитель ОС (`;` Windows, `:` иначе); пустое = не выставляется | REQ-basalt-019 |
+| ST-01 | Путь к исполняемому файлу (Запуск) | Кастомный бинарь Basalt | `App.tsx` Input + picker | строка | N | Пустое = `basalt-server` из PATH; Windows picker по exe | REQ-basalt-001, 009 |
+| ST-02 | Папка с конфигом (Запуск) | Рабочая папка запуска | `App.tsx` Input + folder picker | строка | N | Пустое = cwd не выставляется | REQ-basalt-001 |
+| ST-03 | URL health check (Дополнительно) | Где проверять живость сервера | `App.tsx` | URL | N | Валидация SSRF: только localhost/private, http/https, без userinfo; читается из store в get_server_info | REQ-basalt-007, 026 |
+| ST-04 | Доп. аргументы запуска (Запуск) | Флаги Basalt | `App.tsx` | строка | N | Кавычки поддерживаются; незакрытая -> fallback + warning; ручной `--api-key` мигрирует в secret-файл (очищенные args возвращаются после Save); при конфликте Err | REQ-basalt-003, 023 |
+| ST-05 | Загрузка настроек | Прочитать config | `App.tsx`; `lib.rs` `get_settings` | SettingsStore (config+secret) | L (settingsLoaded=false), ERR (inline + retry), banner migration_error | config.json по `dirs::config_dir()/basalt-manager/config.json`; возвращает config без ключа + has_api_key + migration_error; битый JSON -> backup + событие | REQ-basalt-005, 023 |
+| ST-06 | Сохранение настроек | Записать config без потери | `App.tsx`; `lib.rs` `save_settings` | JSON settings (служебные ключи внутри) | L (busySave), ERR (тост + sticky Save-бар с подписью группы), dirty по группам | Валидация типов/диапазонов до записи; `basalt_api_key` string/absent, `basalt_api_key_clear` bool/absent; конфликт -> Err; strip служебных до merge; возвращает `{has_api_key, basalt_extra_args}`; backup `.bak` + `config-corrupted`; merge сохраняет selected_model; миграция manual key в merged candidate | REQ-basalt-005, 022, 023 |
+| ST-07 | Предпросмотр команды (Запуск) | Точная команда до Start | `App.tsx`; `lib.rs` `preview_basalt_launch` (+ чистое ядро) | effective config из store + формы + apiKeyInput | L, ERR (`role=alert`), warning `used_fallback` | Debounce, sequence guard; `redacted`, `effective_config`, `ignored_manual_flags`; сохранённый ключ даёт `--api-key-file` без передачи ключа в payload; `--model`/`--alias` при effective config -> ошибка | REQ-basalt-008, 024 |
+| ST-08 | API-ключ (Запуск) | Ключ без утечки, редактирование | `App.tsx` write-only input + Очистить; `lib.rs` секрет-файл | apiKeyInput, флаг clear | N, ERR (тип/конфликт) | `get_settings` не отдаёт ключ, только `has_api_key`; placeholder «Ключ сохранён»; пустой ввод не затирает; clear: config без ключа -> удалить файл, при ошибке delete Err и has_api_key=true; replace атомарный (.old, rollback); путь `secrets/api_key` 0600 Unix, профиль Windows; миграция из config.json и manual extra args (byte-span удаление, неоднозначность -> Err); migration_error-баннер с Повторить | REQ-basalt-023, 024, REQ-settings-002, 003 |
+| ST-09 | Панель конфига Basalt (Конфиг Basalt) | Читать/править `basalt_config.json` | `App.tsx`; `lib.rs` `read_basalt_config`/`write_basalt_config` | effective config | L, E, ERR, dirty | Схема 370 путей/208 имён; enum Listbox, anyOf/multi, array textarea, const version; RU_HINTS; CLI-only warning; секреты маска; строгий JSON; атомарная запись + backup | REQ-basalt-010, 015 |
+| ST-10 | Папка моделей (Модели) | Задать папку моделей | `App.tsx` + picker | `models_dir` | N | Default `download_dir/basalt-models`; reload Models по сохранённому значению | REQ-basalt-011 |
+| ST-11 | Свой парсер аргументов | Кавычки/пробелы | `lib.rs` `parse_extra_args`, `parse_extra_spans` | extra_args | N | Кавычки, `""` пустой токен, без backslash-escape; незакрытая -> fallback; span-парсер для миграции ключа | REQ-basalt-003, 023 |
+| ST-12 | Явный файл конфига (Запуск) | Указать `basalt_config.json` | `App.tsx` Input + json picker | `basalt_config_file` | N | Побеждает manual `--config` и default | REQ-basalt-008 |
+| ST-13 | PATH-префикс (Запуск) | Пути окружения Basalt | `App.tsx` Input + folder picker | `basalt_env_path` | N | Склейка с PATH, разделитель ОС; пустое не выставляется | REQ-basalt-019 |
+| ST-14 | Баннер migration_error (Запуск) | Исправить неоднозначные настройки | `App.tsx` | `migration_error` из get_settings | ERR (текст + Повторить), скрыт при null | Файлы не меняются до успешной миграции; Save над merged candidate чистит ошибку; launch/preview работают с manual key и маскируют его | REQ-basalt-023, REQ-settings-002, 003 |
 
 ---
 
-## Группа: Settings: Reverse SSH туннель
+## Группа: Settings: Reverse SSH туннель (под-вкладка Туннель)
 
 | id | RU имя | Ценность для юзера | Точка входа | Входные данные | Состояния | Известные лимиты | Ссылка на spec |
 |----|--------|--------------------|-------------|----------------|-----------|------------------|----------------|
-| T-01 | Список хостов из ~/.ssh/config | Не вводить хост руками | App.tsx:1091-1102; lib.rs:1179 (`list_ssh_hosts`) | файл `~/.ssh/config` | L, E (нет хостов), ERR (retry) | Триггер только открытие Settings; успех кэшируется на сессию, ошибка не кэшируется; wildcard-хосты пропускаются; второй алиас Host и `Include`/`Match` не разбираются (TUN-08) | REQ-tunnel-001 |
-| T-02 | Автозаполнение из выбранного хоста | Выбор хоста заполняет host и port | App.tsx:551-561 | выбор из списка | N | `ssh_host = user@host` (или host/имя); `ssh_port = port` из конфига если >0; ручное редактирование после не блокируется | REQ-tunnel-002 |
-| T-03 | SSH хост (user@host) | Указать целевую машину для туннеля | App.tsx:1106-1113 | строка | N (disabled до загрузки) | Пустое = кнопка запуска туннеля disabled (App.tsx:776, 789-793) | REQ-tunnel-001 |
-| T-04 | SSH порт | Указать порт ssh | App.tsx:1115-1121 | число | ERR (только тост при Save; inline-ошибки у поля нет, TUN-06) | Фронт: 1..65535; `parseInt` молча режет дробную часть (`22.5` -> `22`); бэкенд `validate_port` 0 и >65535 отклоняются | REQ-tunnel-002 |
-| T-05 | Remote spec (-R) | Описать проброс портов | App.tsx:1132-1138 | строка | ERR (при сохранении) | Формат `remote_ip:remote_port:local_ip:local_port` (4 части); порты 1,3 должны быть ненулевыми u16 | REQ-tunnel-002 |
-| T-06 | Keepalive (секунды) | Управлять ServerAliveInterval | App.tsx:1149-1157, 499-504 | число | ERR (поле) | Диапазон 0..3600; 0 = отключён и не подменяется дефолтом 30 | REQ-tunnel-003 |
-| T-07 | Запустить туннель | Поднять reverse SSH | App.tsx (`runTunnelStart`); lib.rs (`start_tunnel`) | `tunnel.*` из формы настроек (тот же объект, что сохраняется) | L (busyTunnelStart), ERR (тост) | ssh args 1:1: `-N -T -p <port> -o BatchMode=yes -o ServerAliveInterval=<keepalive> -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new -R <spec> <host>`; stdin null, stdout/stderr piped; ssh_host с `-` отклоняется; UI блокирует кнопку только по пустому host (TUN-07) | REQ-tunnel-004 |
-| T-08 | Остановить туннель | Завершить ssh процесс | App.tsx (`runTunnelStop`); lib.rs (`stop_tunnel`) | нет | L (busyTunnelStop), ERR (тост) | Убивает child; supervisor выходит по `active=false` | REQ-tunnel-005 |
-| T-09 | Статус туннеля | Видеть, активен ли туннель | App.tsx (poll 3с); lib.rs (`get_tunnel_status`) | state | N (poll) | `parseTunnelStatus`: `running:<s>` -> active, `restarting` -> supervisor в паузе (отдельно от stopped), `stopped`; внешний туннель не виден (подсказка в UI) | REQ-tunnel-005 |
-| T-10 | Supervisor перезапуск туннеля | Туннель сам восстанавливается после обрыва | lib.rs (supervisor); события App.tsx | `TunnelLaunch` захвачен один раз на старте supervisor (используется supervisor на каждом рестарте); `restart_delay_secs` 1..3600 (default 10), `restart_max_attempts` 0..1000 (default 0) | N (фоновый), ERR (событие `tunnel-restart-failed` payload `{attempts, delay_secs}`), `tunnel-restarting` payload `{delay_secs}` | Фиксированная пауза `restart_delay_secs` (Stop прерывает); счётчик коротких сессий: сессия >=60с сбрасывает в 0, короткая/spawn error +1; лимит `max>0 && failures >= max` -> failed; `max=0` = без лимита; keepalive/delay/max берутся из захваченного launch | REQ-tunnel-005 |
-| T-11 | Пауза перезапуска туннеля | Настроить `restart_delay_secs` | App.tsx (inline ошибки) | число 1..3600 | ERR (поле, inline) | 0 -> "минимум 1 с"; hand-edited нечисловой/null/дробный/вне диапазона -> Err при Save и при запуске | REQ-tunnel-005, REQ-tunnel-006 |
-| T-12 | Лимит попыток перезапуска | Ограничить `restart_max_attempts` | App.tsx (inline ошибки) | число 0..1000 | ERR (поле, inline) | 0 = без лимита; вне диапазона -> Err русский | REQ-tunnel-005, REQ-tunnel-006 |
+| T-01 | Список хостов из ~/.ssh/config | Не вводить хост руками | `App.tsx`; `lib.rs` `list_ssh_hosts` | `~/.ssh/config` | L, E, ERR (retry) | Триггер открытие Settings; успех кэшируется, ошибка нет; wildcard/Include/Match не разбираются | REQ-tunnel-001 |
+| T-02 | Автозаполнение из хоста | Заполнить host/port | `App.tsx` | выбор | N | `user@host`, port из конфига если >0; ручная правка не блокируется | REQ-tunnel-002 |
+| T-03 | SSH хост | Целевая машина | `App.tsx` | строка | N | Пустое => Start disabled; host с `-` отклоняется | REQ-tunnel-001 |
+| T-04 | SSH порт | Порт ssh | `App.tsx` | число | ERR (inline) | Клиент 1..65535; бэкенд строго: null/строка/дробное/отрицательное/вне -> Err русский, отсутствие -> 22 | REQ-tunnel-002, REQ-basalt-022 |
+| T-05 | Remote spec (-R) | Проброс портов | `App.tsx` | строка | ERR | Формат 4 частей, порты ненулевые u16 | REQ-tunnel-002 |
+| T-06 | Keepalive | ServerAliveInterval | `App.tsx` | число | ERR (поле) | 0..3600, 0 = отключён, строгая валидация на save/start | REQ-tunnel-003, REQ-basalt-022 |
+| T-07 | Запустить туннель | Reverse SSH | `App.tsx` `runTunnelStart`; `lib.rs` `start_tunnel` | `tunnel.*` из формы | L (optimistic tunnelStarting сразу: «Подключение...», Start busy, Stop доступен), ERR (тост) | ssh args 1:1 скрипту; stdin null, stdout/stderr piped; окно пробы TUNNEL_START_PROBE 2с: ранний выход -> Err с redacted stderr через join drain; spawn error cleanup; Stop в окне -> Ok-отмена без error-тоста; Windows без окна консоли | REQ-tunnel-004, 007, 010, REQ-basalt-022, 025 |
+| T-08 | Остановить туннель | Завершить ssh | `App.tsx` `runTunnelStop`; `lib.rs` `stop_tunnel` | нет | L, ERR (тост) | Инкремент session_id, child забирается/убивается, starting=false; supervisor выходит | REQ-tunnel-005, 007 |
+| T-09 | Статус туннеля (подробный) | Видеть состояние, PID, попытку, таймер, ошибку | `App.tsx` (адаптивный poll); `lib.rs` `get_tunnel_state`, compatibility `get_tunnel_status` | TunnelState | N (state всегда), ERR (last_error) | JSON: state starting/running/restarting/failed/stopped, pid, uptime_secs, attempts, delay_secs, next_retry_in_secs, last_error; read-only в starting (без try_wait); attempts = число коротких сессий серии, 0 только после здоровой >=60с; UI «Подключение.../Запущен/Перезапуск через Nс (попытка X)/Ошибка/Остановлен» | REQ-tunnel-005, 007, 009, REQ-ui-005 |
+| T-10 | Supervisor перезапуск туннеля | Автовосстановление | `lib.rs` supervisor; события/логи | TunnelLaunch с старта; delay 1..3600 default 10; max 0..1000 default 0 | N, ERR (`tunnel-restart-failed`), `tunnel-restarting` одно на серию `{delay_secs, attempts}` | Фиксированная пауза, Stop прерывает; failures/max логика по коротким сессиям; in_streak; app-логи (source app, stream stderr): "Туннель: соединение потеряно" (count), "Туннель: попытки исчерпаны (N)", "Туннель восстановлен (PID N)", "Туннель: ошибка запуска ssh: <err>", "Туннель запущен (PID N)"; last_error/next_retry_at; spawned_at с момента spawn | REQ-tunnel-005, 008, 009 |
+| T-11 | Пауза перезапуска | `restart_delay_secs` | `App.tsx` | число 1..3600 | ERR (inline) | 0 -> «минимум 1 с»; строгая валидация save/start | REQ-tunnel-005, 006, REQ-basalt-022 |
+| T-12 | Лимит попыток | `restart_max_attempts` | `App.tsx` | число 0..1000 | ERR (inline) | 0 = без лимита; failed до Start/Stop | REQ-tunnel-005, 006, REQ-basalt-022 |
 
 ---
 
@@ -82,8 +91,8 @@ spec-delta в `openspec/changes/*/specs/*/spec.md`, `README.md`.
 
 | id | RU имя | Ценность для юзера | Точка входа | Входные данные | Состояния | Известные лимиты | Ссылка на spec |
 |----|--------|--------------------|-------------|----------------|-----------|------------------|----------------|
-| TH-01 | Переключение темы | Светлая/тёмная тема, запоминается | App.tsx:165-178, 626-638 | localStorage `theme` | N | Первый запуск следует `prefers-color-scheme`; выбор хранится в localStorage, не в config.json | REQ-basalt-006 |
-| I18N | Локализация интерфейса | (не реализовано) | весь App.tsx | нет | N | Интерфейс только на русском, строки захардкожены; i18n-системы нет | нет spec |
+| TH-01 | Светлая/тёмная тема | Компактная тема 9Router-стиля, запоминается | `App.tsx`; `tokens/*.json`, `src/tokens.css`, `src/index.css` | localStorage `theme` / prefers-color-scheme | N | Токены плотности: control md 32/sm 28, spacing semantic, radius; dark shadows none в том же namespace; feedback-цвета через text-токены, dark overrides; light tertiary advisory; переключение в шапке | REQ-basalt-006, REQ-ui-003 |
+| I18N | Локализация | Не реализовано | `App.tsx` | нет | N | Только русский, строки в коде | нет spec |
 
 ---
 
@@ -91,97 +100,67 @@ spec-delta в `openspec/changes/*/specs/*/spec.md`, `README.md`.
 
 | id | RU имя | Ценность для юзера | Точка входа | Входные данные | Состояния | Известные лимиты | Ссылка на spec |
 |----|--------|--------------------|-------------|----------------|-----------|------------------|----------------|
-| A-01 | Проверить обновления | Скачать и установить новую версию | App.tsx:478-489, 613-625; lib.rs:597 (`check_update`) | updater plugin | L (checkingUpdate), ERR (тост) | Endpoint GitHub releases `latest.json`, pubkey в tauri.conf.json; скачивает и ставит сразу; не перезапускает приложение, хотя сообщение обещает перезапуск (SYS-01) | нет spec |
-| TR-01 | System tray | Управлять приложением из трея | lib.rs:39-74 | нет | N | Меню: Показать/Выход; иконки running/stopped/restarting | нет spec |
-| TR-02 | Скрытие в трей при закрытии | Не убивать фоновые процессы случайно | lib.rs:77-85 | нет | N | CloseRequested предотвращается, окно hide; quit в трее убивает детей | нет spec |
-| SYS-01 | Тост уведомлений событий | Видеть события без потери макета | App.tsx:180-186, 642-654 | строка сообщения | E (нет тоста), auto-hide 5с | Один тост за раз; закрытие вручную; config-corrupted тост говорит "восстановлен из бэкапа", фактически копия `.bak` + запись нового config (SYS-02) | нет spec |
-| SYS-02 | Редкация секретов в логах | Не утекать API-ключ/пароли/токены в логи | lib.rs `redact_log_line`; secrets в `AppState` | строки stdout+stderr | N | regex по bearer/password/token/IP + литерал секрета (>=6) в raw и percent-encoded формах + значения `--api-key*` -> `[REDACTED]`; секреты = `basalt_api_key` + ручной `--api-key` из extra args; обновляются в save_settings/spawn/restart, очищаются Stop; ring buffer 2000 | нет spec |
+| A-01 | Проверить обновления | Установить новую версию | `App.tsx`; `lib.rs` `check_update` | updater | L, ERR (тост) | Скачивает/ставит сразу; не перезапускает приложение | нет spec |
+| TR-01 | System tray | Управление из трея | `lib.rs` | нет | N | Показать/Выход; иконки running/stopped/restarting/failed | нет spec |
+| TR-02 | Скрытие в трей | Не убивать процессы | `lib.rs` | нет | N | Close -> hide; quit убивает детей | нет spec |
+| SYS-01 | Тосты событий | События без потери макета | `App.tsx` `showEvent` | msg + key | E, auto-hide 5с | Дедуп по key с `(xN)`, таймер продлевается; tunnel-restarting одно на серию без x20; health online->offline один тост key health-offline, повтор не спамит, online сбрасывает; health не пишет в backend-лог и console.error | REQ-ui-004 |
+| SYS-02 | Редкация секретов | Не утекать API-ключ/пароли/IP | `lib.rs` `redact_log_line`, `secrets_from_effective` | строки stdout/stderr/app | N | regex + литерал секрета (>=6) raw/percent + `--api-key*`; секреты из secret-файла + manual extra args; обновляются при init/save/clear/start/restart; ring 2000 уникальных с count | REQ-basalt-020, 023 |
 
 ---
 
 ## Flows
 
-Многошаговые пользовательские сценарии. Шаги с точками входа (file:line).
-
 ### Flow 1: Первый запуск
-
-1. Приложение стартует, тема берётся из `prefers-color-scheme` (App.tsx:166-171, main.tsx).
-2. Поллинг статусов Basalt и туннеля каждые 3с (App.tsx:298-299).
-3. Загружаются локальные модели (App.tsx:301), выбранная модель (App.tsx:302), настройки (App.tsx:303).
-4. Пользователь видит вкладку Server: Basalt остановлен, туннель не запущен (App.tsx:678-814).
-5. Действия недоступны, пока Settings не загружены (App.tsx:1175, 1185-1187).
+1. App стартует, theme из prefers-color-scheme/localStorage.
+2. SettingsStore init: config + secret + миграция; битый config -> backup/событие; migration_error не блокирует старт.
+3. Poll get_server_info/get_tunnel_state (1с в переходных, 3с иначе), logs poll 1с всегда, загрузка моделей/settings.
+4. Server-карточка и статус-строка показывают состояния, модель, PID/uptime; кнопка «Логи» доступна.
 
 ### Flow 2: Настроить и запустить Basalt
-
-1. Открыть Settings (App.tsx:657-673, tab settings).
-2. Указать `basalt_path` (ST-01), `basalt_config_dir` (ST-02), `basalt_url` (ST-03), `basalt_extra_args` (ST-04).
-3. «Сохранить настройки» (App.tsx:506-549) больше не обязательно для Start: старт идёт из несохранённой формы; Save нужен только чтобы закрепить.
-4. Открыть вкладку Server (App.tsx:666).
-5. Нажать «Запустить» (App.tsx:1009-1023 -> `start_basalt` с объектом настроек из формы, lib.rs:155).
-6. Бэкенд проверяет, не отвечает ли health-check уже (lib.rs:158-167), спавнит процесс, вешает фоновый монитор.
-7. Статус становится «Онлайн» через poll (App.tsx:354-365); лимит: poll-статус перечитывает URL с диска, при несохранённом `basalt_url` даёт устаревший ответ (F3).
+1. Settings -> под-вкладка Запуск (ST-01..ST-08, ST-12, ST-13); Дополнительно (ST-03).
+2. Preview из effective config (введённый ключ до Save, сохранённый ключ из файла); миграция manual key при Save, очищенные extra args возвращаются в поле.
+3. Start на Server: payload с apiKeyInput (если есть), backend добавляет ключ из store, пишет per-PID файл, spawn с CREATE_NO_WINDOW.
+4. UI показывает полный статус: running/external/offline/stopped, PID/uptime, URL, модель, last_error; poll 1с пока переходное.
 
 ### Flow 3: Скачать модель
+1. Models -> browse/search -> «Скачать» (picker при нескольких файлах).
+2. Прогресс download-progress, финализация `.old`, refresh локальных/каталога.
 
-1. Открыть вкладку Models (App.tsx:666).
-2. Browse: группа раскрывается по клику (App.tsx:1218-1279); или поиск по запросу (App.tsx:862-881).
-3. Нажать «Скачать» у модели (App.tsx:709-744 -> `download_model`, lib.rs): место записи = `models_dir` (ST-09), повтор при "Файл уже есть" через confirm.
-4. Прогресс через событие `download-progress` (App.tsx:883-910).
-5. По завершении refresh локального списка и каталога; файл в `models_dir` (default `~/Downloads/basalt-models/`). Выбор файла через picker `list_model_files` (radiogroup); без resume.
-
-### Flow 4: Выбрать модель и подготовить запуск
-
-1. Вкладка Models, секция «Скачанные модели» (App.tsx:819-860).
-2. Нажать «Выбрать» у модели (App.tsx:841-854 -> `select_model`, lib.rs:1000).
-3. Модель помечается «Выбрана», сохраняется в config.
-4. Перейти на вкладку Server: имя модели видно с подсказкой (App.tsx:982-990).
-5. Вручную добавить `--model <имя>` в `basalt_extra_args` (ST-04; кавычки поддерживаются, ST-11), сохранить, запустить.
+### Flow 4: Выбрать модель
+1. Models -> «Выбрать» -> select_model через SettingsStore.
+2. Модель в Server-карточке и статус-строке; save_settings не откатывает selected_model.
 
 ### Flow 5: Остановить Basalt
-
-1. Вкладка Server, сервер в состоянии online/offline (App.tsx:706).
-2. Нажать «Остановить» (App.tsx:706-721 -> `stop_basalt`, lib.rs:300).
-3. Бэкенд выставляет `manually_stopped=true`, убивает child.
-4. Авто-перезапуск не срабатывает (lib.rs:226-234).
-5. Статус через poll становится «Остановлен». Известный дефект: монитор забирает child из state, поэтому Stop/quit не убивают процесс, статус врёт, guard двойного старта пуст (SYS-03).
+1. Server -> «Остановить» -> stop_basalt; manual stop; auto-restart не срабатывает; статус stopped, last_error очищен.
 
 ### Flow 6: Настроить и запустить туннель
+1. Settings -> под-вкладка Туннель: hosts, host/port/remote/keepalive/delay/max.
+2. Save; Server-карточка туннеля.
+3. Start: optimistic tunnelStarting, «Подключение...», Stop доступен; backend окно 2с; ранний отказ -> Err с текстом ssh; Stop в окне -> Ok-отмена без error-тоста.
+4. Состояние из get_tunnel_state: running (PID/uptime), restarting (через Nс, попытка X), failed (last_error), stopped; Windows без окна консоли.
 
-1. Вкладка Settings (App.tsx:974).
-2. Список хостов из `~/.ssh/config` грузится при открытии (App.tsx:366-370 -> `list_ssh_hosts`, lib.rs:1179).
-3. Выбрать хост: host и port заполняются (App.tsx:551-561) или ввести вручную (T-03, T-04, T-05, T-06).
-4. Сохранить (App.tsx:506-549).
-5. Вкладка Server, карточка «Туннель» (App.tsx:744-799).
-6. Нажать «Запустить» (`runTunnelStart` -> `start_tunnel`): запускается с переданным объектом настроек формы; `ssh_host` с `-` отклоняется бэкендом до spawn (T-07).
-7. Статус туннеля через poll: `running:<s>` -> «Активен», `restarting` -> «Перезапускается», `stopped` -> «Не запущен» (T-09).
-
-### Flow 7 (фоновый): Авто-перезапуск Basalt при падении
-
-1. Basalt запущен приложением (Flow 2).
-2. Процесс завершается не ручным стопом (lib.rs:224-235).
-3. Эмитится `basalt-crashed` (lib.rs:229), пользователь видит тост (App.tsx:271-273).
-4. Exponential backoff 1с..60с, до 10 попыток рестарта с теми же exe/args/dir (lib.rs:252-286).
-5. Успех: `basalt-restarted` (App.tsx:274-276); исчерпание: `basalt-restart-failed` (App.tsx:277-279).
+### Flow 7 (фоновый): Авто-перезапуск Basalt
+1. Crash -> basalt-crashed в app-лог + тост.
+2. Backoff 1..60с до 10 попыток, те же exe/args/dir, CREATE_NO_WINDOW.
+3. Успех: basalt-restarted; исчерпание: basalt-restart-failed; last_error в get_server_info.
 
 ### Flow 8 (фоновый): Supervisor перезапуск туннеля
+1. ssh падает -> app-лог (source app, stream stderr) «Туннель: соединение потеряно» (count при повторах).
+2. tunnel-restarting эмитится один раз на серию; UI постоянно показывает restarting с try/таймером/попыткой из get_tunnel_state (poll 1с).
+3. Успех: state running, attempts сохраняет число коротких сессий; app-лог (stderr) «Туннель восстановлен (PID N)», last_error очищен.
+4. Здоровая сессия >=60с сбрасывает failures/attempts/in_streak.
+5. Ошибка spawn: app-лог (stderr) «Туннель: ошибка запуска ssh: <err>», attempts+1, last_error; исчерпание max: app-лог (stderr) «Туннель: попытки исчерпаны (N)», state failed, tunnel-restart-failed. При старте туннеля app-лог (stderr) «Туннель запущен (PID N)».
 
-1. Туннель запущен приложением (Flow 6).
-2. ssh процесс падает (lib.rs:464-491).
-3. Пауза `restart_delay_secs` (default 10), эмитится `tunnel-restarting` c payload `{delay_secs}`.
-4. Рестарт с тем же `TunnelLaunch`, захваченным один раз на старте supervisor (keepalive/delay/max не перечитываются из config).
-5. Лимит: `restart_max_attempts` (0 = без лимита) по последовательным коротким сессиям (<60с; здоровая сессия сбрасывает счётчик); исчерпание: `tunnel-restart-failed` с payload `{attempts, delay_secs}`.
+### Flow 9: Логи live с любой вкладки
+1. Кнопка «Логи» в статус-строке открывает drawer-dialog с focus trap, Escape возвращает фокус.
+2. Poll 1с всегда; merge по id, sort/trim по seq; каждая строка `[Basalt/SSH/Приложение/stream]`, повторы `(повтор x N)`; copy видимых строк в том же виде.
+3. Внешний Basalt: empty поясняет недоступность stdout/stderr; приложение-обёртка показывает app-строки туннеля.
 
-### Flow 9: Настроить запуск через preview
+### Flow 10: Правка basalt_config.json
+1. Settings -> под-вкладка Конфиг Basalt: выбрать файл/папку.
+2. Схема 370 путей, маска секретов, типы, dirty; Save атомарно с `.bak`.
 
-1. Открыть Settings, править exe/config_dir/extra_args (ST-01, ST-02, ST-11).
-2. Preview пересчитывается: debounce 250 мс, sequence guard, App.tsx:497-517.
-3. Пока preview pending, Start disabled; незакрытая кавычка даёт warning `used_fallback` (App.tsx:1448-1452), запуск не блокируется.
-4. Нажать Start на Server: запускается ровно с показанным argv (тот же объект настроек, не с диска).
-
-### Flow 10: Править basalt_config.json
-
-1. Settings, панель конфига (ST-10): указать папку или выбрать файл.
-2. Файл читается из `<dir>/basalt_config.json`; неизвестные ключи raw, секреты маска, числа/boolean типизированы.
-3. Правка значений; dirty-индикатор.
-4. Save: запись в файл, `.bak` с timestamp, защита mtime/read-only/symlink/permissions (App.tsx:618-626, lib.rs:1588-1614).
-5. Второй Save без правок проходит с новым stamp; быстрый двойной клик может дать ложную ошибку (известный лимит F-07).
+### Flow 11: Миграция ключа и migration_error
+1. При load/save поле basalt_api_key и ручной --api-key в extra args переносятся в secrets/api_key (byte-span удаление; конфликт/кавычки -> Err без записи).
+2. При ошибке get_settings возвращает Ok с migration_error; баннер в Запуске с Повторить; пользователь правит extra args, Save мигрирует и чистит ошибку.
+3. Preview/start работают и при migration_error, маскируя manual key.

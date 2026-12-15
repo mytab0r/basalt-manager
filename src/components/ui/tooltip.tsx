@@ -143,7 +143,7 @@ export function Tooltip({
             id={tooltipId}
             role="tooltip"
             className={cn(
-              "fixed z-[80] max-w-60 rounded-md bg-tooltip-bg px-3 py-1.5 text-xs text-tooltip-text shadow-md",
+              "fixed z-[80] max-w-60 rounded-md bg-tooltip-bg px-3 py-1.5 text-xs text-tooltip-text shadow-[var(--shadow-md)]",
               "animate-in fade-in-0 zoom-in-95 duration-150",
             )}
             style={getPosition() as React.CSSProperties}

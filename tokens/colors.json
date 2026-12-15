@@ -226,23 +226,37 @@
     "$description": "Dark mode semantic overrides, swapped at :root[data-theme='dark']",
 
     "text": {
-      "primary":   { "$type": "color", "$value": "{primitive.neutral.50}" },
-      "secondary": { "$type": "color", "$value": "{primitive.neutral.400}" },
-      "tertiary":  { "$type": "color", "$value": "{primitive.neutral.500}" },
+      "primary":   { "$type": "color", "$value": "#f4f4f5" },
+      "secondary": { "$type": "color", "$value": "#a1a1aa" },
+      "tertiary":  { "$type": "color", "$value": "#8b8b94", "$description": "Dark tertiary: >=4.5:1 on dark page and card" },
       "disabled":  { "$type": "color", "$value": "{primitive.neutral.600}" },
       "on-action": { "$type": "color", "$value": "{primitive.neutral.900}", "$description": "Dark text on silver primary #e5e5e6" },
-      "link":      { "$type": "color", "$value": "{primitive.blue.400}", "$description": "Lighter in dark for ≥4.5:1 on dark surfaces (blue.600 fails)" },
+      "link":      { "$type": "color", "$value": "{primitive.blue.400}", "$description": "Lighter in dark for >=4.5:1 on dark surfaces (blue.600 fails)" },
       "link-hover":{ "$type": "color", "$value": "{primitive.blue.300}" }
     },
     "surface": {
-      "page":   { "$type": "color", "$value": "{primitive.neutral.950}" },
-      "card":   { "$type": "color", "$value": "{primitive.neutral.900}" },
-      "raised": { "$type": "color", "$value": "{primitive.neutral.800}" },
-      "sunken": { "$type": "color", "$value": "{primitive.black}" }
+      "page":   { "$type": "color", "$value": "#09090b" },
+      "card":   { "$type": "color", "$value": "#111113" },
+      "raised": { "$type": "color", "$value": "#17171a" },
+      "sunken": { "$type": "color", "$value": "#050506" }
     },
     "border": {
-      "default": { "$type": "color", "$value": "{primitive.hairline.dark}", "$description": "Hairline 0.08 alpha" },
-      "strong":  { "$type": "color", "$value": "{primitive.neutral.500}", "$description": "Essential control boundary: 4.1:1 on dark page (meets 3:1)" }
+      "default": { "$type": "color", "$value": "rgba(255, 255, 255, 0.08)", "$description": "Decorative hairline in dark" },
+      "strong":  { "$type": "color", "$value": "#78716c", "$description": "Essential control boundary in dark" }
+    },
+    "feedback": {
+      "error-bg":       { "$type": "color", "$value": "#2a1215" },
+      "error-text":     { "$type": "color", "$value": "#fca5a5" },
+      "error-border":   { "$type": "color", "$value": "#7f1d1d" },
+      "warning-bg":     { "$type": "color", "$value": "#2a2110" },
+      "warning-text":   { "$type": "color", "$value": "#fcd34d" },
+      "warning-border": { "$type": "color", "$value": "#78350f" },
+      "success-bg":     { "$type": "color", "$value": "#0f2418" },
+      "success-text":   { "$type": "color", "$value": "#86efac" },
+      "success-border": { "$type": "color", "$value": "#166534" },
+      "info-bg":        { "$type": "color", "$value": "#111c2e" },
+      "info-text":      { "$type": "color", "$value": "#93c5fd" },
+      "info-border":    { "$type": "color", "$value": "#1e3a8a" }
     },
     "action": {
       "primary":       { "$type": "color", "$value": "{primitive.silver.100}", "$description": "Accent #e5e5e6 for dark" },

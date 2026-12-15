@@ -10,18 +10,18 @@
     },
     "sm": {
       "$type": "dimension",
-      "$value": "32px",
+      "$value": "28px",
       "$description": "Compact controls"
     },
     "md": {
       "$type": "dimension",
-      "$value": "40px",
+      "$value": "32px",
       "$description": "Default control height"
     },
     "lg": {
       "$type": "dimension",
-      "$value": "48px",
-      "$description": "Prominent / comfortable touch (recommended primary)"
+      "$value": "36px",
+      "$description": "Prominent / comfortable touch"
     },
     "xl": {
       "$type": "dimension",

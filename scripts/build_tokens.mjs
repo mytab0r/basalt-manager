@@ -119,6 +119,7 @@ const GROUPS = [
   [['font.weight', 'typography.fontWeight'], 'weight-'],
   [['font.leading', 'typography.lineHeight'], 'leading-'],
   [['space', 'spacing.scale'], 'space-'],
+  [['spacing.semantic'], 'space-'],
   [['radius', 'borders.radius'], 'radius-'],
   [['borders.radius-semantic'], 'radius-'],
   [['shadow', 'shadows.elevation'], 'shadow-'],
@@ -220,7 +221,7 @@ for (const [paths, prefix] of GROUPS) emitLeafOrGroup(at(paths), prefix, 'light'
 // a shadow that references a surface (the focus ring's gap colour) has to follow dark
 if (colors.dark) {
   const darkMap = flattenDark(colors.dark);
-  emitLeafOrGroup(at(['shadow', 'shadows.elevation']), 'shadow-', 'dark', darkMap);
+  emitLeafOrGroup(at(['shadows.dark.elevation', 'shadow', 'shadows.elevation']), 'shadow-', 'dark', darkMap);
   emitLeafOrGroup(at(['shadows.focus-ring']), 'shadow-focus-ring', 'dark', darkMap);
 }
 

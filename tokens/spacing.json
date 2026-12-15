@@ -27,16 +27,21 @@
     "$description": "Purpose-based spacing aliases",
 
     "page": {
-      "inline-padding":  { "$type": "dimension", "$value": "{scale.4}", "$description": "16px: page horizontal padding (mobile)" },
-      "inline-padding-lg": { "$type": "dimension", "$value": "{scale.8}", "$description": "32px: page horizontal padding (desktop)" },
+      "inline-padding":  { "$type": "dimension", "$value": "{scale.3}", "$description": "12px: page horizontal padding (mobile)" },
+      "inline-padding-lg": { "$type": "dimension", "$value": "{scale.6}", "$description": "24px: page horizontal padding (desktop)" },
       "section-gap":     { "$type": "dimension", "$value": "{scale.16}", "$description": "64px: gap between page sections" },
       "section-gap-sm":  { "$type": "dimension", "$value": "{scale.10}", "$description": "40px: gap between sub-sections" }
     },
 
     "card": {
-      "padding":      { "$type": "dimension", "$value": "{scale.6}", "$description": "24px: card content padding" },
-      "padding-sm":   { "$type": "dimension", "$value": "{scale.4}", "$description": "16px: compact card padding" },
-      "gap":          { "$type": "dimension", "$value": "{scale.4}", "$description": "16px: gap between card items" }
+      "padding":      { "$type": "dimension", "$value": "{scale.3}", "$description": "12px: card content padding" },
+      "padding-sm":   { "$type": "dimension", "$value": "{scale.2}", "$description": "8px: compact card padding" },
+      "padding-lg":   { "$type": "dimension", "$value": "{scale.4}", "$description": "16px: lead card padding" },
+      "gap":          { "$type": "dimension", "$value": "{scale.2}", "$description": "8px: gap between card items" }
+    },
+
+    "section": {
+      "gap":          { "$type": "dimension", "$value": "{scale.3}", "$description": "12px: gap between sections" }
     },
 
     "stack": {

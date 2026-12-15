@@ -7,12 +7,39 @@ import { Input } from "@/components/ui/input";
 import { Listbox } from "@/components/ui/listbox";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
-  parseBasaltStatus,
-  parseTunnelStatus,
+  parseTunnelState,
+  parseServerInfo,
+  deriveTunnelUi,
+  deriveServerUi,
+  serverHealth,
   formatTunnelRestarting,
   formatTunnelRestartFailed,
-  type StatusInfo,
+  DEFAULT_TUNNEL_STATE,
+  DEFAULT_SERVER_INFO,
+  type TunnelState,
+  type ServerInfo,
 } from "@/lib/status";
+import {
+  mergeLogLines,
+  maxLogSeq,
+  formatLogLine,
+  formatLogsForCopy,
+  type LogLine,
+} from "@/lib/logs";
+import {
+  SETTINGS_GROUPS,
+  settingsFieldDomId,
+  buildSettingsValues,
+  computeGroupDirty,
+  overallDirty,
+  groupErrors,
+  firstErrorGroup,
+  validateSettingsForm,
+  type SettingsGroupId,
+  type SettingsField,
+  type SettingsErrors,
+  type SettingsValues,
+} from "@/lib/settingsGroups";
 import { schemaFields, type SchemaField } from "@/lib/basaltSchema";
 import {
   setAtPath,
@@ -75,11 +102,11 @@ interface ModelFile {
   size_bytes: number;
 }
 
-interface LogLine {
-  seq: number;
-  source: "basalt" | "ssh";
-  stream: "stdout" | "stderr";
+interface ToastState {
+  key: string | null;
   text: string;
+  count: number;
+  expiresAt: number;
 }
 
 interface FilePickerState {
@@ -135,25 +162,35 @@ interface AppSettings {
   basalt_path?: string;
   basalt_config_dir?: string;
   basalt_config_file?: string;
-  basalt_api_key?: string;
   basalt_env_path?: string;
   basalt_url?: string;
   basalt_extra_args?: string;
   models_dir?: string;
   tunnel?: Partial<TunnelSettings>;
   selected_model?: string;
+  has_api_key?: boolean;
+  migration_error?: string | null;
+}
+
+interface SaveSettingsResult {
+  has_api_key: boolean;
+  basalt_extra_args: string;
+}
+
+function buildLaunchConfig(settings: AppSettings, apiKeyInput: string) {
+  return {
+    basalt_path: settings.basalt_path,
+    basalt_config_dir: settings.basalt_config_dir,
+    basalt_config_file: settings.basalt_config_file,
+    basalt_env_path: settings.basalt_env_path,
+    basalt_url: settings.basalt_url,
+    basalt_extra_args: settings.basalt_extra_args,
+    models_dir: settings.models_dir,
+    ...(apiKeyInput ? { basalt_api_key: apiKeyInput } : {}),
+  };
 }
 
 type Tab = "server" | "models" | "settings";
-
-function formatUptime(seconds: number): string {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = seconds % 60;
-  if (h > 0) return `${h}h ${m}m ${s}s`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
-}
 
 function formatBytes(bytes: number): string {
   if (bytes === 0) return "0 B";
@@ -164,11 +201,9 @@ function formatBytes(bytes: number): string {
 }
 
 // Human error messages (F-9.2): map invoke/network/parse errors to readable Russian text
-function humanError(error: unknown, context: string): string {  const msg = error instanceof Error ? error.message : String(error);
+function humanError(error: unknown, context: string): string {
+  const msg = error instanceof Error ? error.message : String(error);
   const lower = msg.toLowerCase();
-
-  // Log full error for debugging, show human text to user
-  console.error(`[Error] ${context}:`, error);
 
   if (lower.includes("failed to fetch") || lower.includes("network") || lower.includes("econnrefused")) {
     return `${context}: не удалось подключиться к серверу. Проверьте интернет или попробуйте позже.`;
@@ -212,10 +247,6 @@ const DEFAULT_TUNNEL: TunnelSettings = {
 function modelStem(name: string): string {
   const base = name.replace(/\.basalt$/i, "");
   return base.split("/").pop() || base;
-}
-
-function formatLogLine(line: LogLine): string {
-  return `[${line.source}/${line.stream}] ${line.text}`;
 }
 
 function fieldTextValue(value: unknown): string {
@@ -262,14 +293,18 @@ function normalizeLocalModels(data: unknown): LocalModelInfo[] {
 
 function App() {
   const [tab, setTab] = useState<Tab>("server");
-  const [basaltStatus, setBasaltStatus] = useState<StatusInfo>({ status: "stopped" });
-  const [tunnelStatus, setTunnelStatus] = useState<StatusInfo>({ status: "stopped" });
-  const [lastEvent, setLastEvent] = useState<string | null>(null);
+  const [serverInfo, setServerInfo] = useState<ServerInfo>(DEFAULT_SERVER_INFO);
+  const [tunnelState, setTunnelState] = useState<TunnelState>(DEFAULT_TUNNEL_STATE);
+  const [serverInfoLoaded, setServerInfoLoaded] = useState(false);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const [tunnelStarting, setTunnelStarting] = useState(false);
+  const [toast, setToast] = useState<ToastState | null>(null);
 
   // Per-action busy states (F-9.1)
   const [busyBasaltStart, setBusyBasaltStart] = useState(false);
   const [busyBasaltStop, setBusyBasaltStop] = useState(false);
   const [busyTunnelStart, setBusyTunnelStart] = useState(false);
+  const pendingTunnelStopRef = useRef(false);
   const [busyTunnelStop, setBusyTunnelStop] = useState(false);
   const [busySearch, setBusySearch] = useState(false);
   const [busyDownloadId, setBusyDownloadId] = useState<string | null>(null);
@@ -292,13 +327,26 @@ function App() {
     setIsDark(!isDark);
   };
 
-  // Toast auto-hide (F-4.4)
+  // Toast auto-hide (F-4.4) with optional key-based repeat counter.
   const toastTimerRef = useRef<ReturnType<typeof setTimeout>>();
-  const showEvent = useCallback((msg: string) => {
-    setLastEvent(msg);
+  const showEvent = useCallback((msg: string, opts?: { key?: string }) => {
+    const key = opts?.key ?? null;
+    setToast((prev) => {
+      const same = key !== null && prev !== null && prev.key === key;
+      return {
+        key,
+        text: same ? prev.text : msg,
+        count: same ? prev.count + 1 : 1,
+        expiresAt: Date.now() + 5000,
+      };
+    });
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setLastEvent(null), 5000);
+    toastTimerRef.current = setTimeout(() => setToast(null), 5000);
   }, []);
+
+  // Health transition tracking: one toast per online -> offline transition.
+  const prevHealthRef = useRef<"online" | "offline" | null>(null);
+  const basaltUrlRef = useRef("http://127.0.0.1:8080/health");
 
   // Models
   const [browseGroups, setBrowseGroups] = useState<ModelGroup[]>([]);
@@ -317,12 +365,17 @@ function App() {
   const pickerSeqRef = useRef(0);
   const downloadButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
-  // Process logs (REQ-basalt-020)
+  // Process logs (REQ-basalt-020): always polling; the drawer shows them from any tab.
   const [logLines, setLogLines] = useState<LogLine[]>([]);
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [logLoading, setLogLoading] = useState(true);
+  const [logError, setLogError] = useState<string | null>(null);
   const logLastSeqRef = useRef<number | null>(null);
   const logPollBusyRef = useRef(false);
   const logContainerRef = useRef<HTMLDivElement>(null);
   const logAtBottomRef = useRef(true);
+  const logsButtonRef = useRef<HTMLButtonElement>(null);
+  const logsDialogRef = useRef<HTMLDivElement>(null);
 
   // Settings
   const [settings, setSettings] = useState<AppSettings>({});
@@ -333,7 +386,11 @@ function App() {
   const [keepaliveStr, setKeepaliveStr] = useState<string>(String(DEFAULT_TUNNEL.keepalive_secs));
   const [restartDelayStr, setRestartDelayStr] = useState<string>(String(DEFAULT_TUNNEL.restart_delay_secs));
   const [restartMaxStr, setRestartMaxStr] = useState<string>(String(DEFAULT_TUNNEL.restart_max_attempts));
-  const [showApiKey, setShowApiKey] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [apiKeyClear, setApiKeyClear] = useState(false);
+  const [settingsGroup, setSettingsGroup] = useState<SettingsGroupId>("launch");
+  const [settingsErrors, setSettingsErrors] = useState<SettingsErrors>({});
+  const [saveError, setSaveError] = useState<{ group: SettingsGroupId; message: string } | null>(null);
   const [lastDownloadedFile, setLastDownloadedFile] = useState<string | null>(null);
   const lastDownloadedFileRef = useRef<string | null>(null);
   const [sshHosts, setSshHosts] = useState<SshHost[]>([]);
@@ -375,48 +432,78 @@ function App() {
   const configLoadedPathRef = useRef("");
   const configLoadedRequestRef = useRef("");
   const configLoadSeqRef = useRef(0);
+  const statusSeqRef = useRef(0);
 
   // Snapshot for dirty check (F-4.3)
-  const [settingsSnapshot, setSettingsSnapshot] = useState<{
-    settings: AppSettings;
-    tunnel: TunnelSettings;
-    sshPortStr: string;
-    keepaliveStr: string;
-    restartDelayStr: string;
-    restartMaxStr: string;
-  } | null>(null);
+  const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsValues | null>(null);
 
   const refreshStatuses = useCallback(async () => {
-    try {
-      const [basalt, tunnelStatus] = await Promise.all([
-        invoke<string>("get_basalt_status"),
-        invoke<string>("get_tunnel_status"),
-      ]);
-      setBasaltStatus(parseBasaltStatus(basalt));
-      setTunnelStatus(parseTunnelStatus(tunnelStatus));
-    } catch (error) {
-      console.error("Failed to get status:", error);
+    const seq = ++statusSeqRef.current;
+    let failed = false;
+    const [tunnelResult, serverResult] = await Promise.allSettled([
+      invoke<TunnelState>("get_tunnel_state"),
+      invoke<ServerInfo>("get_server_info"),
+    ]);
+    if (seq !== statusSeqRef.current) return;
+    if (tunnelResult.status === "fulfilled") {
+      setTunnelState(parseTunnelState(tunnelResult.value));
+    } else {
+      failed = true;
     }
-  }, []);
+    let health: "online" | "offline" | null = null;
+    if (serverResult.status === "fulfilled") {
+      const parsed = parseServerInfo(serverResult.value);
+      setServerInfo(parsed);
+      setServerInfoLoaded(true);
+      health = serverHealth(parsed);
+    } else {
+      failed = true;
+      setServerInfo((prev) => ({ ...prev, state: "offline", health_ok: false }));
+      health = "offline";
+    }
+    setPollError(failed ? "Не удалось обновить статус. Повторим автоматически." : null);
+    if (health === "online") {
+      prevHealthRef.current = "online";
+      setToast((prev) => (prev && prev.key === "health-offline" ? null : prev));
+    } else if (health === "offline") {
+      if (prevHealthRef.current === "online") {
+        showEvent(`Basalt не отвечает (${basaltUrlRef.current})`, { key: "health-offline" });
+      }
+      prevHealthRef.current = "offline";
+    } else {
+      prevHealthRef.current = null;
+    }
+  }, [showEvent]);
 
   const loadSettings = useCallback(async () => {
     try {
       const s = await invoke<AppSettings>("get_settings");
       const tunnelVal: TunnelSettings = { ...DEFAULT_TUNNEL, ...(s.tunnel || {}) };
+      const nextSshPortStr = String(tunnelVal.ssh_port);
+      const nextKeepaliveStr = String(tunnelVal.keepalive_secs);
+      const nextRestartDelayStr = String(tunnelVal.restart_delay_secs);
+      const nextRestartMaxStr = String(tunnelVal.restart_max_attempts);
       setSettings(s);
       setTunnel(tunnelVal);
-      setSshPortStr(String(tunnelVal.ssh_port));
-      setKeepaliveStr(String(tunnelVal.keepalive_secs));
-      setRestartDelayStr(String(tunnelVal.restart_delay_secs));
-      setRestartMaxStr(String(tunnelVal.restart_max_attempts));
-      setSettingsSnapshot({
-        settings: s,
-        tunnel: tunnelVal,
-        sshPortStr: String(tunnelVal.ssh_port),
-        keepaliveStr: String(tunnelVal.keepalive_secs),
-        restartDelayStr: String(tunnelVal.restart_delay_secs),
-        restartMaxStr: String(tunnelVal.restart_max_attempts),
-      });
+      setSshPortStr(nextSshPortStr);
+      setKeepaliveStr(nextKeepaliveStr);
+      setRestartDelayStr(nextRestartDelayStr);
+      setRestartMaxStr(nextRestartMaxStr);
+      setSettingsSnapshot(
+        buildSettingsValues({
+          settings: s,
+          tunnel: tunnelVal,
+          sshPortStr: nextSshPortStr,
+          keepaliveStr: nextKeepaliveStr,
+          restartDelayStr: nextRestartDelayStr,
+          restartMaxStr: nextRestartMaxStr,
+        }),
+      );
+      setApiKeyInput("");
+      setApiKeyClear(false);
+      setSettingsErrors({});
+      setSaveError(null);
+      basaltUrlRef.current = s.basalt_url?.trim() || "http://127.0.0.1:8080/health";
       setSettingsLoaded(true);
       setSettingsError(null);
       setAppliedModelsDir(s.models_dir ?? "");
@@ -487,11 +574,8 @@ function App() {
       void loadSettings();
     });
 
-    refreshStatuses();
-    const interval = setInterval(refreshStatuses, 3000);
-
     loadLocalModels();
-    invoke<string | null>("get_selected_model").then(setSelectedModel).catch(console.error);
+    invoke<string | null>("get_selected_model").then(setSelectedModel).catch(() => {});
     loadSettings();
 
     return () => {
@@ -504,9 +588,25 @@ function App() {
       unlistenTunnelFailed.then((fn) => fn());
       unlistenTunnelRestarting.then((fn) => fn());
       unlistenConfigCorrupted.then((fn) => fn());
-      clearInterval(interval);
     };
-  }, [refreshStatuses, loadLocalModels, loadSettings, showEvent]);
+  }, [loadLocalModels, loadSettings, showEvent]);
+
+  // Status polling: 1s while the tunnel is starting/restarting, else 3s.
+  const fastPoll =
+    busyTunnelStart ||
+    tunnelStarting ||
+    tunnelState.state === "starting" ||
+    tunnelState.state === "restarting" ||
+    serverInfo.state === "offline" ||
+    busyBasaltStart ||
+    busyBasaltStop;
+  useEffect(() => {
+    void refreshStatuses();
+    const interval = setInterval(() => {
+      void refreshStatuses();
+    }, fastPoll ? 1000 : 3000);
+    return () => clearInterval(interval);
+  }, [refreshStatuses, fastPoll]);
 
   // Load model groups when models tab opens (F-5.5: inline error/retry)
   useEffect(() => {
@@ -539,7 +639,7 @@ function App() {
     setPreviewPending(true);
     setPreviewError(null);
     const timer = setTimeout(() => {
-      invoke<LaunchPreview>("preview_basalt_launch", { config: settings })
+      invoke<LaunchPreview>("preview_basalt_launch", { config: buildLaunchConfig(settings, apiKeyInput) })
         .then((p) => {
           if (seq !== previewSeq.current) return;
           setPreview(p);
@@ -560,55 +660,47 @@ function App() {
     settings.basalt_path,
     settings.basalt_config_dir,
     settings.basalt_config_file,
-    settings.basalt_api_key,
     settings.basalt_env_path,
     settings.basalt_extra_args,
+    apiKeyInput,
   ]);
 
-  // Process logs polling (REQ-basalt-020): 1s, accumulate by seq.
-  useEffect(() => {
-    if (tab !== "server") return;
-    let cancelled = false;
-    const poll = async () => {
-      if (logPollBusyRef.current) return;
-      logPollBusyRef.current = true;
-      try {
-        const since = logLastSeqRef.current;
-        const lines = await invoke<LogLine[]>("get_logs", { sinceSeq: since });
-        if (cancelled || !Array.isArray(lines)) return;
-        const fresh = lines.filter(
-          (line) => logLastSeqRef.current === null || line.seq > logLastSeqRef.current,
-        );
-        if (fresh.length === 0) return;
-        const maxSeq = Math.max(...fresh.map((line) => line.seq));
-        logLastSeqRef.current =
-          logLastSeqRef.current === null ? maxSeq : Math.max(logLastSeqRef.current, maxSeq);
-        setLogLines((prev) => {
-          const map = new Map<number, LogLine>();
-          for (const line of prev) map.set(line.seq, line);
-          for (const line of fresh) map.set(line.seq, line);
-          return [...map.values()].sort((a, b) => a.seq - b.seq).slice(-2000);
-        });
-      } catch (error) {
-        console.error("Failed to get logs:", error);
-      } finally {
-        logPollBusyRef.current = false;
+  // Process logs polling (REQ-basalt-020): always active, 1s, merge by id.
+  const pollLogs = useCallback(async () => {
+    if (logPollBusyRef.current) return;
+    logPollBusyRef.current = true;
+    try {
+      const since = logLastSeqRef.current;
+      const lines = await invoke<LogLine[]>("get_logs", { sinceSeq: since });
+      if (Array.isArray(lines)) {
+        const maxSeq = maxLogSeq(lines);
+        if (maxSeq !== null) {
+          logLastSeqRef.current =
+            logLastSeqRef.current === null ? maxSeq : Math.max(logLastSeqRef.current, maxSeq);
+        }
+        if (lines.length > 0) setLogLines((prev) => mergeLogLines(prev, lines));
       }
-    };
-    void poll();
+      setLogError(null);
+    } catch (error) {
+      setLogError(humanError(error, "Не удалось загрузить логи"));
+    } finally {
+      setLogLoading(false);
+      logPollBusyRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    void pollLogs();
     const interval = setInterval(() => {
-      void poll();
+      void pollLogs();
     }, 1000);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-    };
-  }, [tab]);
+    return () => clearInterval(interval);
+  }, [pollLogs]);
 
   useEffect(() => {
     const el = logContainerRef.current;
-    if (el && logAtBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [logLines]);
+    if (el && logsOpen && logAtBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [logLines, logsOpen]);
 
   // Lazy-load SSH hosts when Settings tab mounts (F-3.3)
   const loadSshHosts = useCallback(async () => {
@@ -795,7 +887,7 @@ function App() {
     setBusyBasaltStart(true);
     try {
       // Same settings object as the preview: unsaved edits launch exactly what was shown.
-      const result = await invoke<string>("start_basalt", { config: settings });
+      const result = await invoke<string>("start_basalt", { config: buildLaunchConfig(settings, apiKeyInput) });
       showEvent(result);
       refreshStatuses();
     } catch (error) {
@@ -818,8 +910,23 @@ function App() {
     }
   };
 
+  const stopTunnelNow = async () => {
+    setBusyTunnelStop(true);
+    try {
+      const result = await invoke<string>("stop_tunnel");
+      showEvent(result);
+    } catch (error) {
+      showEvent(humanError(error, "Не удалось остановить туннель"));
+    } finally {
+      setBusyTunnelStop(false);
+      void refreshStatuses();
+    }
+  };
+
   const runTunnelStart = async () => {
     setBusyTunnelStart(true);
+    // Optimistic: show "Подключение..." and keep Stop reachable during the 2s probe window.
+    setTunnelStarting(true);
     try {
       // Same contract as Start Basalt: launch exactly the form values, not the disk copy.
       const port = parseInt(sshPortStr, 10);
@@ -837,26 +944,27 @@ function App() {
           },
         },
       });
-      showEvent(result);
-      refreshStatuses();
+      // Stop during the start window resolves start_tunnel with this Ok string: cancel, no toast.
+      if (result !== "Туннель остановлен") showEvent(result);
     } catch (error) {
-      showEvent(humanError(error, "Не удалось запустить туннель"));
+      if (!pendingTunnelStopRef.current) showEvent(humanError(error, "Не удалось запустить туннель"));
     } finally {
       setBusyTunnelStart(false);
+      setTunnelStarting(false);
+      if (pendingTunnelStopRef.current) {
+        pendingTunnelStopRef.current = false;
+        await stopTunnelNow();
+      } else void refreshStatuses();
     }
   };
 
   const runTunnelStop = async () => {
-    setBusyTunnelStop(true);
-    try {
-      const result = await invoke<string>("stop_tunnel");
-      showEvent(result);
-      refreshStatuses();
-    } catch (error) {
-      showEvent(humanError(error, "Не удалось остановить туннель"));
-    } finally {
-      setBusyTunnelStop(false);
+    // Stop pressed while start_tunnel is still in flight: defer until it resolves.
+    if (busyTunnelStart) {
+      pendingTunnelStopRef.current = true;
+      return;
     }
+    await stopTunnelNow();
   };
 
   const handleSearch = async () => {
@@ -954,6 +1062,7 @@ function App() {
     try {
       await invoke("clear_logs");
       setLogLines([]);
+      // Cursor stays: clear_logs does not reset the backend seq.
       logAtBottomRef.current = true;
     } catch (error) {
       showEvent(humanError(error, "Не удалось очистить логи"));
@@ -963,12 +1072,76 @@ function App() {
   const handleCopyLogs = async () => {
     if (logLines.length === 0) return;
     try {
-      await navigator.clipboard.writeText(logLines.map(formatLogLine).join("\n"));
+      await navigator.clipboard.writeText(formatLogsForCopy(logLines));
       showEvent("Логи скопированы");
     } catch {
       showEvent("Не удалось скопировать логи в буфер обмена");
     }
   };
+
+  const retryLogs = () => {
+    setLogError(null);
+    if (logLines.length === 0) setLogLoading(true);
+    void pollLogs();
+  };
+
+  const openLogsDrawer = () => {
+    logAtBottomRef.current = true;
+    setLogsOpen(true);
+  };
+
+  const closeLogsDrawer = useCallback(() => {
+    setLogsOpen(false);
+    requestAnimationFrame(() => logsButtonRef.current?.focus());
+  }, []);
+
+  useEffect(() => {
+    if (!logsOpen) return;
+    const dialog = logsDialogRef.current;
+    const getFocusable = () => {
+      if (!dialog) return [] as HTMLElement[];
+      return Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+    };
+    const raf = requestAnimationFrame(() => {
+      const list = getFocusable();
+      (list[0] ?? dialog)?.focus();
+    });
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeLogsDrawer();
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const list = getFocusable();
+      if (list.length === 0) {
+        e.preventDefault();
+        dialog?.focus();
+        return;
+      }
+      const first = list[0];
+      const last = list[list.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !dialog?.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialog?.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [logsOpen, closeLogsDrawer]);
 
   const handleLogScroll = () => {
     const el = logContainerRef.current;
@@ -981,6 +1154,7 @@ function App() {
     try {
       await invoke("select_model", { modelId });
       setSelectedModel(modelId);
+      setServerInfo((prev) => ({ ...prev, selected_model: modelId }));
       showEvent(`Выбрана модель: ${modelId}`);
     } catch (error) {
       showEvent(humanError(error, "Не удалось выбрать модель"));
@@ -1002,78 +1176,66 @@ function App() {
     }
   };
 
-  // Dirty check (F-4.3): compare current form to snapshot
-  const isDirty = settingsSnapshot ? (
-    JSON.stringify(settings) !== JSON.stringify(settingsSnapshot.settings) ||
-    JSON.stringify(tunnel) !== JSON.stringify({ ...settingsSnapshot.tunnel, ssh_port: parseInt(settingsSnapshot.sshPortStr, 10) || 0 }) ||
-    sshPortStr !== settingsSnapshot.sshPortStr ||
-    keepaliveStr !== settingsSnapshot.keepaliveStr ||
-    restartDelayStr !== settingsSnapshot.restartDelayStr ||
-    restartMaxStr !== settingsSnapshot.restartMaxStr
-  ) : false;
+  // Dirty check (F-4.3): per settings group + overall.
+  const currentSettingsValues = buildSettingsValues({
+    settings,
+    tunnel,
+    sshPortStr,
+    keepaliveStr,
+    restartDelayStr,
+    restartMaxStr,
+  });
+  const groupDirty = computeGroupDirty(currentSettingsValues, settingsSnapshot, apiKeyInput, apiKeyClear);
+  const isDirty = overallDirty(groupDirty);
+  const errorsByGroup = groupErrors(settingsErrors);
 
-  const keepaliveError = !keepaliveStr.trim()
-    ? "Укажите keepalive (0 = отключить)"
-    : (() => {
-        const n = parseInt(keepaliveStr, 10);
-        return isNaN(n) || n < 0 || n > 3600 ? "Keepalive должен быть от 0 до 3600 секунд" : undefined;
-      })();
-
-  const restartDelayError = (() => {
-    if (!restartDelayStr.trim()) return "Укажите задержку перезапуска (1-3600 с)";
-    const n = parseIntegerStrict(restartDelayStr);
-    if (n === null) return "Задержка перезапуска должна быть целым числом";
-    if (n < 1) return "Задержка перезапуска: минимум 1 с";
-    if (n > 3600) return "Задержка перезапуска должна быть не больше 3600 с";
-    return undefined;
-  })();
-
-  const restartMaxError = (() => {
-    if (!restartMaxStr.trim()) return "Укажите максимум попыток (0 = без лимита)";
-    const n = parseIntegerStrict(restartMaxStr);
-    if (n === null) return "Максимум попыток должен быть целым числом";
-    if (n < 0 || n > 1000) return "Максимум попыток должен быть от 0 до 1000";
-    return undefined;
-  })();
+  const clearFieldError = (field: SettingsField) => {
+    setSettingsErrors((prev) => {
+      if (!(field in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[field];
+      return copy;
+    });
+  };
 
   const handleSaveSettings = async () => {
-    // Validate ssh_port (F-4.5)
-    const portNum = parseInt(sshPortStr, 10);
-    if (!sshPortStr.trim() || isNaN(portNum) || portNum < 1 || portNum > 65535) {
-      showEvent("Не удалось сохранить: укажите корректный порт SSH (1-65535).");
+    const errors = validateSettingsForm({
+      sshPortStr,
+      keepaliveStr,
+      restartDelayStr,
+      restartMaxStr,
+    });
+    setSettingsErrors(errors);
+    setSaveError(null);
+    const firstError = firstErrorGroup(errors);
+    if (firstError) {
+      setSettingsGroup(firstError.group);
+      requestAnimationFrame(() => {
+        document.getElementById(settingsFieldDomId(firstError.field))?.focus();
+      });
       return;
     }
 
-    if (keepaliveError) {
-      showEvent(`Не удалось сохранить: ${keepaliveError}`);
-      return;
-    }
-    if (restartDelayError) {
-      showEvent(`Не удалось сохранить: ${restartDelayError}`);
-      return;
-    }
-    if (restartMaxError) {
-      showEvent(`Не удалось сохранить: ${restartMaxError}`);
-      return;
-    }
-    const keepalive = parseInt(keepaliveStr, 10);
-    const restartDelay = parseIntegerStrict(restartDelayStr) ?? tunnel.restart_delay_secs;
-    const restartMax = parseIntegerStrict(restartMaxStr) ?? tunnel.restart_max_attempts;
+    const portNum = parseInt(sshPortStr.trim(), 10);
+    const keepalive = parseInt(keepaliveStr.trim(), 10);
+    const restartDelay = parseInt(restartDelayStr.trim(), 10);
+    const restartMax = parseInt(restartMaxStr.trim(), 10);
 
     setBusySave(true);
     try {
       // Send only editable fields: selected_model is owned by select_model and
       // must survive a settings Save (REQ-basalt-005 merge).
-      await invoke("save_settings", {
+      const result = await invoke<SaveSettingsResult>("save_settings", {
         settings: {
           basalt_path: settings.basalt_path,
           basalt_config_dir: settings.basalt_config_dir,
           basalt_config_file: settings.basalt_config_file,
-          basalt_api_key: settings.basalt_api_key,
           basalt_env_path: settings.basalt_env_path,
           basalt_url: settings.basalt_url,
           basalt_extra_args: settings.basalt_extra_args,
           models_dir: settings.models_dir,
+          ...(apiKeyInput ? { basalt_api_key: apiKeyInput } : {}),
+          ...(apiKeyClear ? { basalt_api_key_clear: true } : {}),
           tunnel: {
             ssh_host: tunnel.ssh_host,
             ssh_port: portNum,
@@ -1084,7 +1246,7 @@ function App() {
           },
         },
       });
-      // Update snapshot after successful save
+      // Update snapshot after successful save; server returns the cleaned extra args.
       const newTunnel = {
         ...tunnel,
         ssh_port: portNum,
@@ -1092,23 +1254,46 @@ function App() {
         restart_delay_secs: restartDelay,
         restart_max_attempts: restartMax,
       };
+      const nextSshPortStr = String(portNum);
+      const nextKeepaliveStr = String(keepalive);
+      const nextRestartDelayStr = String(restartDelay);
+      const nextRestartMaxStr = String(restartMax);
+      const nextSettings: AppSettings = {
+        ...settings,
+        basalt_extra_args:
+          typeof result?.basalt_extra_args === "string" ? result.basalt_extra_args : settings.basalt_extra_args,
+        has_api_key:
+          typeof result?.has_api_key === "boolean" ? result.has_api_key : settings.has_api_key,
+        migration_error: null,
+      };
+      setSettings(nextSettings);
       setTunnel(newTunnel);
-      setKeepaliveStr(String(keepalive));
-      setRestartDelayStr(String(restartDelay));
-      setRestartMaxStr(String(restartMax));
-      setSettingsSnapshot({
-        settings: { ...settings },
-        tunnel: newTunnel,
-        sshPortStr: String(portNum),
-        keepaliveStr: String(keepalive),
-        restartDelayStr: String(restartDelay),
-        restartMaxStr: String(restartMax),
-      });
+      setSshPortStr(nextSshPortStr);
+      setKeepaliveStr(nextKeepaliveStr);
+      setRestartDelayStr(nextRestartDelayStr);
+      setRestartMaxStr(nextRestartMaxStr);
+      setApiKeyInput("");
+      setApiKeyClear(false);
+      setSettingsErrors({});
+      setSaveError(null);
+      setSettingsSnapshot(
+        buildSettingsValues({
+          settings: nextSettings,
+          tunnel: newTunnel,
+          sshPortStr: nextSshPortStr,
+          keepaliveStr: nextKeepaliveStr,
+          restartDelayStr: nextRestartDelayStr,
+          restartMaxStr: nextRestartMaxStr,
+        }),
+      );
+      basaltUrlRef.current = nextSettings.basalt_url?.trim() || "http://127.0.0.1:8080/health";
       showEvent("Настройки сохранены");
       // The applied dir effect reloads Models only when the saved dir changed.
-      setAppliedModelsDir(settings.models_dir ?? "");
+      setAppliedModelsDir(nextSettings.models_dir ?? "");
     } catch (error) {
-      showEvent(humanError(error, "Не удалось сохранить"));
+      const message = humanError(error, "Не удалось сохранить");
+      setSaveError({ group: settingsGroup, message });
+      showEvent(message);
     } finally {
       setBusySave(false);
     }
@@ -1127,26 +1312,26 @@ function App() {
   };
 
   const isWindowsHost = typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
-  const basaltRunning = basaltStatus.status === "online" || basaltStatus.status === "offline" || basaltStatus.status === "external";
-  const basaltOnline = basaltStatus.status === "online";
-  const basaltExternal = basaltStatus.status === "external";
   const manualKeyInArgs = /(^|\s)--api-key(?:=|\s)/i.test(settings.basalt_extra_args || "");
-  const tunnelRunning = tunnelStatus.status === "running";
-  const tunnelRestarting = tunnelStatus.status === "restarting";
-  // Backoff keeps the supervisor alive, so Stop must stay available.
-  const tunnelActive = tunnelRunning || tunnelRestarting;
+  const serverUi = deriveServerUi(serverInfo);
+  const tunnelUi = deriveTunnelUi(tunnelState, tunnelStarting);
+  const tunnelActive = tunnelUi.active;
+  const displayedModel = serverInfo.selected_model ?? selectedModel;
+  const healthUrl = serverUi.url || settings.basalt_url?.trim() || "http://127.0.0.1:8080/health";
+  const logsHint = serverInfoLoaded ? serverUi.logsHint : null;
 
-  const statusBadge = (status: StatusInfo, running: boolean) => {
-    if (status.isExternal) return <Badge variant="warning">Внешний процесс</Badge>;
-    if (!running) return <Badge variant="danger">Оффлайн</Badge>;
-    return status.status === "online"
-      ? <Badge variant="success">Онлайн</Badge>
-      : <Badge variant="danger">Сервер не отвечает</Badge>;
+  const serverBadge = () => {
+    if (serverUi.external) return <Badge variant="warning">Внешний процесс</Badge>;
+    if (serverUi.online) return <Badge variant="success">Онлайн</Badge>;
+    if (serverUi.state === "stopped") return <Badge variant="neutral">Остановлен</Badge>;
+    return <Badge variant="danger">Не отвечает</Badge>;
   };
 
-  const tunnelBadge = (status: StatusInfo) => {
-    if (status.status === "running") return <Badge variant="success">Активен</Badge>;
-    if (status.status === "restarting") return <Badge variant="warning">Перезапускается</Badge>;
+  const tunnelBadge = () => {
+    if (tunnelUi.starting) return <Badge variant="warning">Подключение...</Badge>;
+    if (tunnelUi.running) return <Badge variant="success">Активен</Badge>;
+    if (tunnelUi.restarting) return <Badge variant="warning">Перезапускается</Badge>;
+    if (tunnelUi.failed) return <Badge variant="danger">Ошибка</Badge>;
     return <Badge variant="neutral">Не запущен</Badge>;
   };
 
@@ -1171,6 +1356,28 @@ function App() {
       // Focus the new tab
       requestAnimationFrame(() => {
         document.getElementById(`tab-${nextTab}`)?.focus();
+      });
+    }
+  };
+
+  const handleSubTabKeyDown = (e: React.KeyboardEvent, currentIndex: number) => {
+    const lastIndex = SETTINGS_GROUPS.length - 1;
+    let nextIndex: number | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      nextIndex = (currentIndex + 1) % SETTINGS_GROUPS.length;
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      nextIndex = (currentIndex - 1 + SETTINGS_GROUPS.length) % SETTINGS_GROUPS.length;
+    } else if (e.key === "Home") {
+      nextIndex = 0;
+    } else if (e.key === "End") {
+      nextIndex = lastIndex;
+    }
+    if (nextIndex !== null) {
+      e.preventDefault();
+      const nextGroup = SETTINGS_GROUPS[nextIndex].id;
+      setSettingsGroup(nextGroup);
+      requestAnimationFrame(() => {
+        document.getElementById(`subtab-settings-${nextGroup}`)?.focus();
       });
     }
   };
@@ -1433,7 +1640,7 @@ function App() {
   return (
     <div className="flex flex-col h-screen overflow-hidden relative">
       {/* Header: fixed */}
-      <header className="flex items-center justify-between gap-2 px-4 py-3 border-b border-edge shrink-0">
+      <header className="flex items-center justify-between gap-2 px-page md:px-page-lg py-3 border-b border-edge shrink-0">
         <h1 className="text-[2.5rem] leading-tight font-semibold tracking-tight">Basalt Manager</h1>
         <div className="flex items-center gap-2">
           <Button
@@ -1466,21 +1673,23 @@ function App() {
       </header>
 
       {/* Event toast: overlay, does not shift layout (F-4.4) */}
-      {lastEvent && (
+      {toast && (
         <div
           role="status"
-          className="absolute top-16 left-4 right-4 z-[70] flex items-start gap-2 rounded-md border border-edge bg-raised px-3 py-2 text-sm text-ink shadow-lg sm:left-auto sm:max-w-md"
+          className="absolute top-16 left-4 right-4 z-[70] flex items-start gap-2 rounded-md border border-edge bg-raised px-3 py-2 text-sm text-ink shadow-[var(--shadow-lg)] sm:left-auto sm:max-w-md"
         >
           <AlertCircle className="h-4 w-4 mt-0.5 shrink-0 text-warning" aria-hidden="true" />
-          <span className="flex-1">{lastEvent}</span>
-          <Button variant="ghost" size="icon" aria-label="Скрыть уведомление" onClick={() => setLastEvent(null)}>
+          <span className="flex-1">
+            {toast.count > 1 ? `${toast.text} (x${toast.count})` : toast.text}
+          </span>
+          <Button variant="ghost" size="icon" aria-label="Скрыть уведомление" onClick={() => setToast(null)}>
             <X className="h-3 w-3" aria-hidden="true" />
           </Button>
         </div>
       )}
 
       {/* Tabs */}
-      <nav className="flex gap-1 px-4 pt-3 shrink-0" role="tablist" aria-label="Разделы">
+      <nav className="flex flex-wrap gap-1 px-page md:px-page-lg pt-3 shrink-0" role="tablist" aria-label="Разделы">
         {tabs.map(([id, label, Icon], idx) => (
           <button
             key={id}
@@ -1491,7 +1700,7 @@ function App() {
             tabIndex={tab === id ? 0 : -1}
             onClick={() => setTab(id)}
             onKeyDown={(e) => handleTabKeyDown(e, idx)}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-page ${tab === id ? "bg-accent/15 text-ink font-medium" : "text-muted hover:text-ink"}`}
+            className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-page ${tab === id ? "bg-accent/15 text-ink font-medium" : "text-muted hover:text-ink"}`}
           >
             <Icon className="h-4 w-4" aria-hidden="true" />
             {label}
@@ -1500,29 +1709,36 @@ function App() {
       </nav>
 
       {/* Content: only this scrolls */}
-      <main className="flex-1 overflow-y-auto px-4 py-4 min-h-0">
+      <main className="flex-1 overflow-y-auto px-page md:px-page-lg py-4 min-h-0">
         {tab === "server" && (
-          <div id="panel-server" role="tabpanel" aria-labelledby="tab-server" className="flex flex-col gap-4">
+          <div id="panel-server" role="tabpanel" aria-labelledby="tab-server" className="flex flex-col gap-section">
             {/* Basalt card: lead, larger (F-2.0) */}
-            <section className="rounded-lg border border-edge bg-card p-6 flex flex-col gap-3 shadow-sm">
-              <div className="flex items-center justify-between">
-                <div>
+            <section className="rounded-card border border-edge bg-card p-card-lg flex flex-col gap-3 shadow-[var(--shadow-md)]">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
                   <h2 className="text-xl font-semibold">Basalt Server</h2>
-                  <p className="text-sm text-muted mt-1">
-                    {basaltExternal
-                      ? "Запущен вне приложения. Остановка недоступна."
-                      : basaltRunning
-                        ? `${basaltOnline ? "Отвечает" : "Не отвечает на health check"}${basaltStatus.uptime ? ` · ${formatUptime(basaltStatus.uptime)}` : ""}`
-                        : "Остановлен"}
+                  <p className="text-sm text-muted mt-1 break-words">{serverUi.label}</p>
+                  <p className="text-xs text-muted mt-1 break-all">
+                    Health: <span className="font-mono">{healthUrl}</span>
                   </p>
                 </div>
-                {statusBadge(basaltStatus, basaltRunning)}
+                {serverBadge()}
               </div>
 
-              {selectedModel && (
+              {pollError && (
+                <p className="text-sm text-error break-words" role="status">{pollError}</p>
+              )}
+              {serverUi.lastError && (
+                <p className="text-sm text-error break-words">Ошибка: {serverUi.lastError}</p>
+              )}
+              {logsHint && (
+                <p className="text-sm text-muted break-words">{logsHint}</p>
+              )}
+
+              {displayedModel && (
                 <div className="text-sm">
                   <span className="font-medium">Выбранная модель: </span>
-                  <span className="font-mono">{modelStem(selectedModel)}</span>
+                  <span className="font-mono">{modelStem(displayedModel)}</span>
                   <p className="text-muted text-xs mt-1">
                     {effectiveConfigPath ? (
                       <>
@@ -1530,21 +1746,21 @@ function App() {
                       </>
                     ) : (
                       <>
-                        Модель не передаётся автоматически. Добавьте <code className="font-mono">--model {modelStem(selectedModel)}</code> в дополнительные аргументы запуска в Настройках.
+                        Модель не передаётся автоматически. Добавьте <code className="font-mono">--model {modelStem(displayedModel)}</code> в дополнительные аргументы запуска в Настройках.
                       </>
                     )}
                   </p>
                 </div>
               )}
 
-              {basaltRunning ? (
+              {serverUi.processPresent ? (
                 <Button
                   onClick={runBasaltStop}
-                  disabled={busyBasaltStop || basaltExternal}
+                  disabled={busyBasaltStop || !serverUi.canStop}
                   variant="destructive"
                   className="w-full h-12 text-base"
                   aria-busy={busyBasaltStop}
-                  aria-describedby={basaltExternal ? "basalt-external-hint" : undefined}
+                  aria-describedby={serverUi.external ? "basalt-external-hint" : undefined}
                 >
                   {busyBasaltStop ? (
                     <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
@@ -1590,7 +1806,7 @@ function App() {
                   {previewError}
                 </p>
               )}
-              {basaltExternal && (
+              {serverUi.external && (
                 <p id="basalt-external-hint" className="text-sm text-muted">
                   Процесс запущен вне приложения, остановить отсюда нельзя.
                 </p>
@@ -1598,22 +1814,50 @@ function App() {
             </section>
 
             {/* Tunnel card: quieter (F-2.0) */}
-            <section className="rounded-lg border border-edge bg-card p-4 flex flex-col gap-3">
-              <div className="flex items-center justify-between">
-                <div>
+            <section className="rounded-card border border-edge bg-card p-card flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
                   <h2 className="font-medium">Туннель</h2>
-                  <p className="text-sm text-muted">
-                    {tunnelRestarting
-                      ? "Перезапускается, ssh-хост недоступен"
-                      : tunnelRunning
-                        ? `Активен · ${formatUptime(tunnelStatus.uptime || 0)}`
-                        : "Не запущен"}
-                  </p>
+                  <p className="text-sm text-muted break-words">{tunnelUi.label}</p>
+                  {tunnelUi.restarting && (
+                    <p className="text-xs text-muted">
+                      Попытка: {tunnelUi.attempts}, следующая через: {tunnelUi.nextRetryInSecs ?? tunnelUi.delaySecs} с
+                    </p>
+                  )}
+                  {tunnelUi.lastError && tunnelUi.state !== "failed" && (
+                    <p className="text-sm text-error break-words">Ошибка: {tunnelUi.lastError}</p>
+                  )}
                 </div>
-                {tunnelBadge(tunnelStatus)}
+                {tunnelBadge()}
               </div>
 
-              {tunnelActive ? (
+              {tunnelUi.starting ? (
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    onClick={runTunnelStart}
+                    disabled={busyTunnelStart || !tunnel.ssh_host || tunnelUi.starting}
+                    className="flex-1"
+                    aria-busy={busyTunnelStart || tunnelUi.starting}
+                  >
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    Подключение...
+                  </Button>
+                  <Button
+                    onClick={runTunnelStop}
+                    disabled={busyTunnelStop}
+                    variant="destructive"
+                    className="flex-1"
+                    aria-busy={busyTunnelStop}
+                  >
+                    {busyTunnelStop ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Square className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    {busyTunnelStop ? "Остановка..." : "Остановить"}
+                  </Button>
+                </div>
+              ) : tunnelActive ? (
                 <Button
                   onClick={runTunnelStop}
                   disabled={busyTunnelStop}
@@ -1641,7 +1885,7 @@ function App() {
                   ) : (
                     <Play className="h-4 w-4" aria-hidden="true" />
                   )}
-                  {busyTunnelStart ? "Запуск..." : "Запустить"}
+                  {busyTunnelStart ? "Подключение..." : "Запустить"}
                 </Button>
               )}
               {!tunnelActive && !tunnel.ssh_host && (
@@ -1655,74 +1899,11 @@ function App() {
                 </p>
               )}
             </section>
-
-            {/* Process logs (REQ-basalt-020) */}
-            <section
-              role="region"
-              aria-label="Лог процессов"
-              aria-live="off"
-              className="rounded-lg border border-edge bg-card p-4 flex flex-col gap-3"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="font-medium">Логи</h2>
-                <div className="flex gap-2">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    aria-label="Копировать логи"
-                    disabled={logLines.length === 0}
-                    onClick={handleCopyLogs}
-                  >
-                    Копировать
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    aria-label="Очистить логи"
-                    disabled={logLines.length === 0}
-                    onClick={handleClearLogs}
-                  >
-                    Очистить
-                  </Button>
-                </div>
-              </div>
-              <div
-                ref={logContainerRef}
-                onScroll={handleLogScroll}
-                tabIndex={0}
-                className="rounded-md border border-edge bg-sunken p-2 max-h-64 overflow-auto font-mono text-xs whitespace-pre-wrap break-all"
-              >
-                {logLines.length === 0 ? (
-                  <p className="text-muted">
-                    {basaltExternal
-                      ? "Basalt запущен вне приложения: его stdout/stderr здесь недоступен."
-                      : "Логов пока нет"}
-                  </p>
-                ) : (
-                  logLines.map((line) => (
-                    <div key={line.seq}>{formatLogLine(line)}</div>
-                  ))
-                )}
-              </div>
-            </section>
-
-            {/* Summary footer (F-2.5) */}
-            <footer className="rounded-md border border-edge bg-sunken px-3 py-2 text-xs font-mono text-muted">
-              <span>Basalt: {basaltExternal ? "внешний" : basaltRunning ? (basaltOnline ? "онлайн" : "не отвечает") : "остановлен"}</span>
-              {" · "}
-              <span>Туннель: {tunnelRestarting ? "перезапускается" : tunnelRunning ? "активен" : "не запущен"}</span>
-              {selectedModel && (
-                <>
-                  {" · "}
-                  <span>Модель: {modelStem(selectedModel)}</span>
-                </>
-              )}
-            </footer>
           </div>
         )}
 
         {tab === "models" && (
-          <div id="panel-models" role="tabpanel" aria-labelledby="tab-models" className="flex flex-col gap-4">
+          <div id="panel-models" role="tabpanel" aria-labelledby="tab-models" className="flex flex-col gap-section">
             {/* Downloaded models first (F-5.1) */}
             <section className="flex flex-col gap-2" aria-label="Скачанные модели">
               <div className="flex items-center gap-2">
@@ -1738,7 +1919,7 @@ function App() {
                 <p className="text-sm text-error" role="alert">{modelsDirError}</p>
               )}
               {localModels.length === 0 && !modelsDirError ? (
-                <div className="rounded-md border border-edge bg-sunken p-4 text-center">
+                <div className="rounded-md border border-edge bg-sunken p-card text-center">
                   <p className="text-sm text-muted">
                     Скачанных моделей нет. Положите .basalt сюда:{" "}
                     <span className="font-mono break-all">{modelsDirInfo?.path ?? "папка загрузок/basalt-models"}</span>. Примечание: старые .gguf игнорируются, Basalt использует .basalt.
@@ -1749,7 +1930,7 @@ function App() {
                   {localModels.map((model) => (
                     <div
                       key={model.name}
-                      className={`flex items-center justify-between gap-2 rounded-md border p-2.5 ${selectedModel === model.name ? "border-accent bg-accent/10" : "border-edge bg-sunken"}`}
+                      className={`flex items-center justify-between gap-2 rounded-md border p-2.5 ${displayedModel === model.name ? "border-accent bg-accent/10" : "border-edge bg-sunken"}`}
                     >
                       <div className="flex-1 min-w-0">
                         <span className="text-sm truncate block">{model.name}</span>
@@ -1757,7 +1938,7 @@ function App() {
                           <span className="text-xs text-muted">{formatBytes(model.size_bytes)}</span>
                         )}
                       </div>
-                      {selectedModel === model.name ? (
+                      {displayedModel === model.name ? (
                         <Badge variant="success">Выбрана</Badge>
                       ) : (
                         <Button
@@ -1855,7 +2036,7 @@ function App() {
                 ))}
               </div>
             ) : browseError ? (
-              <div className="rounded-md border border-edge bg-sunken p-4 text-center" role="alert">
+              <div className="rounded-md border border-edge bg-sunken p-card text-center" role="alert">
                 <p className="text-sm text-ink mb-2">{browseError}</p>
                 <Button variant="secondary" size="sm" onClick={retryBrowse}>
                   <RefreshCw className="h-3 w-3" aria-hidden="true" />
@@ -1874,7 +2055,7 @@ function App() {
               </div>
             ) : (
               browseGroups.length === 0 ? (
-                <div className="rounded-md border border-edge bg-sunken p-4 text-center">
+                <div className="rounded-md border border-edge bg-sunken p-card text-center">
                   <p className="text-sm text-muted">Каталог пуст: подходящих моделей Basalt не нашлось.</p>
                 </div>
               ) : (
@@ -1929,9 +2110,9 @@ function App() {
         )}
 
         {tab === "settings" && (
-          <div id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" className="flex flex-col gap-4 pb-24">
+          <div id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" className="flex flex-col gap-section pb-24">
             {!settingsLoaded && settingsError ? (
-              <div className="rounded-md border border-edge bg-sunken p-4" role="alert">
+              <div className="rounded-card border border-edge bg-sunken p-card" role="alert">
                 <p className="text-sm text-ink mb-2">{settingsError}</p>
                 <Button variant="secondary" size="sm" onClick={loadSettings}>
                   <RefreshCw className="h-3 w-3" aria-hidden="true" />
@@ -1940,602 +2121,711 @@ function App() {
               </div>
             ) : (
               <>
-                <section className="rounded-lg border border-edge p-4 flex flex-col gap-3">
-                  <h2 className="font-medium">Basalt</h2>
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center gap-1">
-                      <span className="text-sm text-muted">Путь к исполняемому файлу</span>
-                      <Tooltip content="Путь к бинарю basalt-server. Оставьте пустым для поиска в PATH.">
-                        <Button variant="ghost" size="icon" aria-label="Подсказка: путь к исполняемому файлу" className="h-6 w-6">
-                          <Info className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      </Tooltip>
-                    </div>
-                    <div className="flex gap-2">
-                      <Input
-                        type="text"
-                        aria-label="Путь к исполняемому файлу Basalt"
-                        value={settings.basalt_path || ""}
-                        onChange={(e) => setSettings({ ...settings, basalt_path: e.target.value })}
-                        placeholder="basalt-server"
-                        disabled={!settingsLoaded}
-                        className="flex-1"
-                      />
-                      <Button
-                        variant="secondary"
-                        size="icon"
-                        aria-label="Выбрать исполняемый файл"
-                        disabled={!settingsLoaded}
-                        onClick={async () => {
-                          const { open } = await import("@tauri-apps/plugin-dialog");
-                          const file = await open({
-                            multiple: false,
-                            filters: navigator.userAgent.includes("Windows")
-                              ? [{ name: "Executable", extensions: ["exe"] }]
-                              : undefined,
-                          });
-                          if (file) setSettings({ ...settings, basalt_path: file as string });
-                        }}
+                <div role="tablist" aria-label="Разделы настроек" className="flex flex-wrap gap-1 border-b border-edge pb-2">
+                  {SETTINGS_GROUPS.map((group, idx) => {
+                    const dirtyGroup = groupDirty[group.id];
+                    const groupError = errorsByGroup[group.id];
+                    const hasError = !!groupError && Object.keys(groupError).length > 0;
+                    return (
+                      <button
+                        key={group.id}
+                        id={`subtab-settings-${group.id}`}
+                        role="tab"
+                        aria-selected={settingsGroup === group.id}
+                        aria-controls={`subpanel-settings-${group.id}`}
+                        tabIndex={settingsGroup === group.id ? 0 : -1}
+                        onClick={() => setSettingsGroup(group.id)}
+                        onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
+                        className={`inline-flex flex-wrap items-center gap-1 rounded-md px-3 py-1.5 text-sm whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-page ${settingsGroup === group.id ? "bg-accent/15 text-ink font-medium" : "text-muted hover:text-ink"}`}
                       >
-                        <FolderOpen className="h-4 w-4" aria-hidden="true" />
-                      </Button>
-                    </div>
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center gap-1">
-                      <span className="text-sm text-muted">Папка с конфигом Basalt (рабочая директория)</span>
-                      <Tooltip content="Рабочая папка, из которой запускается Basalt. Папка, где Basalt ищет свои файлы конфигурации.">
-                        <Button variant="ghost" size="icon" aria-label="Подсказка: папка с конфигом" className="h-6 w-6">
-                          <Info className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      </Tooltip>
-                    </div>
-                    <div className="flex gap-2">
-                      <Input
-                        type="text"
-                        aria-label="Папка с конфигом Basalt (рабочая директория)"
-                        value={settings.basalt_config_dir || ""}
-                        onChange={(e) => {
-                          setSettings({ ...settings, basalt_config_dir: e.target.value });
-                          // Choosing a folder means "use <dir>/basalt_config.json".
-                          setConfigPath("");
-                          configLoadedPathRef.current = "";
-                        }}
-                        placeholder="C:\\path\\to\\basalt"
-                        disabled={!settingsLoaded}
-                        className="flex-1"
-                      />
-                      <Button
-                        variant="secondary"
-                        size="icon"
-                        aria-label="Выбрать папку"
-                        disabled={!settingsLoaded}
-                        onClick={async () => {
-                          const { open } = await import("@tauri-apps/plugin-dialog");
-                          const dir = await open({ directory: true });
-                          if (dir) {
-                            setSettings({ ...settings, basalt_config_dir: dir as string });
-                            setConfigPath("");
-                            configLoadedPathRef.current = "";
-                          }
-                        }}
-                      >
-                        <FolderOpen className="h-4 w-4" aria-hidden="true" />
-                      </Button>
-                    </div>
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center gap-1">
-                      <span className="text-sm text-muted">Файл конфига Basalt (--config)</span>
-                      <Tooltip content="Путь к basalt_config.json, который передаётся как --config. Пусто: берётся ручной --config из аргументов или basalt_config.json в папке конфига.">
-                        <Button variant="ghost" size="icon" aria-label="Подсказка: файл конфига Basalt" className="h-6 w-6">
-                          <Info className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      </Tooltip>
-                    </div>
-                    <div className="flex gap-2">
-                      <Input
-                        type="text"
-                        aria-label="Файл конфига Basalt (--config)"
-                        value={settings.basalt_config_file || ""}
-                        onChange={(e) => {
-                          setSettings({ ...settings, basalt_config_file: e.target.value });
-                          setConfigPath("");
-                          configLoadedPathRef.current = "";
-                        }}
-                        placeholder="C:\\path\\to\\basalt_config.json"
-                        disabled={!settingsLoaded}
-                        className="flex-1"
-                      />
-                      <Button
-                        variant="secondary"
-                        size="icon"
-                        aria-label="Выбрать файл конфига Basalt"
-                        disabled={!settingsLoaded}
-                        onClick={async () => {
-                          const { open } = await import("@tauri-apps/plugin-dialog");
-                          const file = await open({ multiple: false, filters: [{ name: "JSON", extensions: ["json"] }] });
-                          if (file) {
-                            setSettings({ ...settings, basalt_config_file: file as string });
-                            setConfigPath("");
-                            configLoadedPathRef.current = "";
-                          }
-                        }}
-                      >
-                        <FolderOpen className="h-4 w-4" aria-hidden="true" />
-                      </Button>
-                    </div>
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center gap-1">
-                      <span className="text-sm text-muted">API-ключ Basalt</span>
-                      <Tooltip content="При заполненном поле ключ передаётся через временный файл --api-key-file и не попадает в аргументы, предпросмотр и логи. Ручные --api-key в аргументах игнорируются.">
-                        <Button variant="ghost" size="icon" aria-label="Подсказка: API-ключ Basalt" className="h-6 w-6">
-                          <Info className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      </Tooltip>
-                    </div>
-                    <div className="flex gap-2">
-                      <Input
-                        type={showApiKey ? "text" : "password"}
-                        aria-label="API-ключ Basalt"
-                        value={settings.basalt_api_key || ""}
-                        onChange={(e) => setSettings({ ...settings, basalt_api_key: e.target.value })}
-                        placeholder="sk-..."
-                        autoComplete="off"
-                        disabled={!settingsLoaded}
-                        className="flex-1"
-                      />
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        aria-pressed={showApiKey}
-                        aria-label={showApiKey ? "Скрыть API-ключ" : "Показать API-ключ"}
-                        disabled={!settingsLoaded}
-                        onClick={() => setShowApiKey((v) => !v)}
-                      >
-                        {showApiKey ? "Скрыть" : "Показать"}
-                      </Button>
-                    </div>
-                    <p className="text-xs text-muted">
-                      Ключ передаётся только через файл --api-key-file, значение не попадает в argv.
-                    </p>
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center gap-1">
-                      <span className="text-sm text-muted">PATH-префикс для запуска (basalt_env_path)</span>
-                      <Tooltip content="Каталоги добавляются в начало PATH при запуске и перезапуске. Несколько путей разделяйте разделителем ОС.">
-                        <Button variant="ghost" size="icon" aria-label="Подсказка: PATH-префикс" className="h-6 w-6">
-                          <Info className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      </Tooltip>
-                    </div>
-                    <div className="flex gap-2">
-                      <Input
-                        type="text"
-                        aria-label="PATH-префикс для запуска"
-                        value={settings.basalt_env_path || ""}
-                        onChange={(e) => setSettings({ ...settings, basalt_env_path: e.target.value })}
-                        placeholder={isWindowsHost ? "C:\\venv\\nvidia\\cu13\\bin\\x86_64" : "/opt/venv/bin"}
-                        disabled={!settingsLoaded}
-                        className="flex-1"
-                      />
-                      <Button
-                        variant="secondary"
-                        size="icon"
-                        aria-label="Выбрать папку для PATH-префикса"
-                        disabled={!settingsLoaded}
-                        onClick={async () => {
-                          const { open } = await import("@tauri-apps/plugin-dialog");
-                          const dir = await open({ directory: true });
-                          if (dir) setSettings({ ...settings, basalt_env_path: dir as string });
-                        }}
-                      >
-                        <FolderOpen className="h-4 w-4" aria-hidden="true" />
-                      </Button>
-                    </div>
-                    <p className="text-xs text-muted">
-                      Разделитель путей: {isWindowsHost ? ";" : ":"}. Пример: {isWindowsHost ? "C:\\venv\\nvidia\\cu13\\bin\\x86_64" : "/opt/venv/bin"}.
-                    </p>
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center gap-1">
-                      <span className="text-sm text-muted">Папка моделей</span>
-                      <Tooltip content="Куда качать и где искать .basalt. Пусто = папка загрузок/basalt-models. Basalt должен искать модели в этой папке.">
-                        <Button variant="ghost" size="icon" aria-label="Подсказка: папка моделей" className="h-6 w-6">
-                          <Info className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      </Tooltip>
-                    </div>
-                    <div className="flex gap-2">
-                      <Input
-                        type="text"
-                        aria-label="Папка моделей"
-                        value={settings.models_dir || ""}
-                        onChange={(e) => setSettings({ ...settings, models_dir: e.target.value })}
-                        placeholder="Папка загрузок/basalt-models"
-                        disabled={!settingsLoaded}
-                        className="flex-1"
-                      />
-                      <Button
-                        variant="secondary"
-                        size="icon"
-                        aria-label="Выбрать папку моделей"
-                        disabled={!settingsLoaded}
-                        onClick={async () => {
-                          const { open } = await import("@tauri-apps/plugin-dialog");
-                          const dir = await open({ directory: true });
-                          if (dir) setSettings({ ...settings, models_dir: dir as string });
-                        }}
-                      >
-                        <FolderOpen className="h-4 w-4" aria-hidden="true" />
-                      </Button>
-                    </div>
-                    <p className="text-xs text-muted">Пусто: папка загрузок/basalt-models.</p>
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center gap-1">
-                      <span className="text-sm text-muted">URL health check</span>
-                      <Tooltip content="Адрес, по которому приложение проверяет, отвечает ли Basalt. Обычно http://127.0.0.1:8080/health.">
-                        <Button variant="ghost" size="icon" aria-label="Подсказка: URL health check" className="h-6 w-6">
-                          <Info className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      </Tooltip>
-                    </div>
-                    <Input
-                      type="text"
-                      aria-label="URL health check"
-                      value={settings.basalt_url || "http://127.0.0.1:8080/health"}
-                      onChange={(e) => setSettings({ ...settings, basalt_url: e.target.value })}
-                      disabled={!settingsLoaded}
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center gap-1">
-                      <span className="text-sm text-muted">Дополнительные аргументы запуска</span>
-                      <Tooltip content={<span>Аргументы передаются бинарю при запуске и авто-перезапуске. Кавычки поддерживаются: <code className="font-mono">--api-key "sk-..."</code>. Путь с пробелами берите в кавычки. Зависит от сборки Basalt.</span>}>
-                        <Button variant="ghost" size="icon" aria-label="Подсказка: дополнительные аргументы запуска" className="h-6 w-6">
-                          <Info className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      </Tooltip>
-                    </div>
-                    <Input
-                      type="text"
-                      aria-label="Дополнительные аргументы запуска"
-                      value={settings.basalt_extra_args || ""}
-                      onChange={(e) => setSettings({ ...settings, basalt_extra_args: e.target.value })}
-                      placeholder="--ctx-size 8192 --threads 8"
-                      disabled={!settingsLoaded}
-                    />
-                    <p className="text-xs text-muted">
-                      Кавычки поддерживаются. Путь с пробелами берите в кавычки.
-                    </p>
-                    {manualKeyInArgs && (
-                      <p className="text-sm text-warning" role="alert">
-                        В аргументах указан --api-key: ключ попадает в командную строку и виден в списке процессов.
-                        Перенесите его в поле «API-ключ». Тогда он передаётся через файл.
-                      </p>
-                    )}
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <span className="text-sm text-muted">Команда запуска (предпросмотр)</span>
-                    <pre
-                      className="rounded-md border border-edge bg-sunken p-2 text-xs font-mono whitespace-pre-wrap break-all"
-                      aria-live="polite"
-                    >
-                      {previewPending ? "вычисляется..." : freshPreview?.display ?? ""}
-                    </pre>
-                    {previewError && <p className="text-sm text-error" role="alert">{previewError}</p>}
-                    {freshPreview?.used_fallback && (
-                      <p className="text-sm text-warning" role="alert">
-                        Кавычки не закрыты: параметры разобраны без учёта кавычек
-                      </p>
-                    )}
-                    {freshPreview?.ignored_manual_flags?.some((f) => f.startsWith("--api-key")) && (
-                      <p className="text-sm text-warning" role="status">
-                        Ручной ключ в аргументах игнорируется, используется поле
-                      </p>
-                    )}
-                    {freshPreview?.ignored_manual_flags?.includes("--config") && (
-                      <p className="text-sm text-warning" role="status">
-                        Ручной --config игнорируется, используется effective config
-                      </p>
-                    )}
-                    {freshPreview?.redacted && (
-                      <p className="text-xs text-muted">Значение ключа в аргументах заменено на [REDACTED].</p>
-                    )}
-                    <p className="text-xs text-muted">
-                      Эффективный конфиг передаётся как --config; при нём --model и --alias отклоняются.
-                    </p>
-                    {freshPreview && !freshPreview.dir && <p className="text-xs text-muted">cwd наследуется.</p>}
-                    {freshPreview?.dir && !isAbsolutePath(freshPreview.exe) && (
-                      <p className="text-xs text-muted">
-                        На Windows относительный путь exe резолвится от cwd приложения, а не от папки конфига.
-                      </p>
-                    )}
-                  </div>
-                </section>
-
-                <section className="rounded-lg border border-edge p-4 flex flex-col gap-3">
-                  <h2 className="font-medium">Конфиг Basalt</h2>
-                  <div className="flex flex-col gap-1">
-                    <span className="text-sm text-muted">Файл конфига</span>
-                    <div className="flex flex-wrap gap-2">
-                      <Input
-                        type="text"
-                        aria-label="Файл конфига Basalt"
-                        value={resolvedConfigPath}
-                        onChange={(e) => {
-                          setConfigPath(e.target.value);
-                        }}
-                        placeholder="Выберите basalt_config.json"
-                        disabled={!settingsLoaded}
-                        className="flex-1"
-                      />
-                      <Button variant="secondary" size="icon" aria-label="Выбрать файл конфига" onClick={pickConfigFile} disabled={!settingsLoaded}>
-                        <FolderOpen className="h-4 w-4" aria-hidden="true" />
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => {
-                          if (resolvedConfigPath) {
-                            configLoadedPathRef.current = "";
-                            void loadConfigFile(resolvedConfigPath);
-                          }
-                        }}
-                        disabled={!resolvedConfigPath || configLoading}
-                        aria-busy={configLoading}
-                      >
-                        <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                        Обновить
-                      </Button>
-                    </div>
-                  </div>
-                  {!resolvedConfigPath ? (
-                    <p className="text-sm text-muted">Укажите папку конфига или выберите файл.</p>
-                  ) : configLoading ? (
-                    <p className="text-sm text-muted" role="status">Чтение конфига...</p>
-                  ) : configError ? (
-                    <p className="text-sm text-error" role="alert">{configError}</p>
-                  ) : configValue !== null ? (
+                        <span className="whitespace-nowrap">{group.label}</span>
+                        {dirtyGroup && <span className="text-xs font-normal text-muted">изменено</span>}
+                        {hasError && <span className="text-xs font-normal text-error">ошибка</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+                {SETTINGS_GROUPS.map((group) => (
+                  <div
+                    key={group.id}
+                    id={`subpanel-settings-${group.id}`}
+                    role="tabpanel"
+                    aria-labelledby={`subtab-settings-${group.id}`}
+                    hidden={settingsGroup !== group.id}
+                    className="flex flex-col gap-section"
+                  >
+                  {group.id === "launch" && (
                     <>
-                      {configDirty && <p className="text-sm text-muted" role="status">Есть несохранённые изменения</p>}
-                      {configVersionMismatch && (
-                        <p className="text-sm text-warning" role="alert">
-                          Версия конфига {String(configVersionGot.value)} не совпадает с вендоренной схемой (2). Сохранение потребует подтверждения.
-                        </p>
+                      {settings.migration_error && (
+                        <div role="alert" className="rounded-card border border-error bg-card p-card flex flex-col gap-2">
+                          <p className="text-sm text-error">{settings.migration_error}</p>
+                          <div>
+                            <Button variant="secondary" size="sm" onClick={() => void loadSettings()}>
+                              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                              Повторить
+                            </Button>
+                          </div>
+                        </div>
                       )}
-                      {configModelError && (
-                        <p className="text-sm text-error" role="alert">{configModelError}</p>
-                      )}
-                      <Input
-                        type="text"
-                        aria-label="Поиск по ключам конфига"
-                        placeholder="Поиск по ключам и описанию"
-                        value={configSearch}
-                        onChange={(e) => setConfigSearch(e.target.value)}
-                      />
-                      {(() => {
-                        const query = configSearch.trim().toLowerCase();
-                        const schemaRows = configSchemaFields.map((field) => ({
-                          field,
-                          got: getAtPath(configValue, field.segments),
-                        }));
-                        const visibleSchema = schemaRows.filter(({ field, got }) => {
-                          if (query) {
-                            return `${field.path} ${field.label} ${field.hint}`.toLowerCase().includes(query);
-                          }
-                          return configShowAll || got.present;
-                        });
-                        const hiddenCount = schemaRows.filter(({ got }) => !got.present).length;
-                        const visibleRaw = rawConfigLeaves.filter(
-                          (leaf) => !query || leaf.path.toLowerCase().includes(query),
-                        );
-                        return (
-                          <>
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="text-xs text-muted">
-                                Ключей схемы: {configSchemaFields.length}, показано: {visibleSchema.length + visibleRaw.length}
-                              </span>
-                              {!query && hiddenCount > 0 && !configShowAll && (
-                                <Button
-                                  variant="secondary"
-                                  size="sm"
-                                  onClick={() => setConfigShowAll(true)}
-                                >
-                                  Показать все ({configSchemaFields.length})
-                                </Button>
-                              )}
-                              {configShowAll && !query && (
-                                <Button
-                                  variant="secondary"
-                                  size="sm"
-                                  onClick={() => setConfigShowAll(false)}
-                                >
-                                  Скрыть пустые
-                                </Button>
-                              )}
-                            </div>
-                            {visibleSchema.length === 0 && visibleRaw.length === 0 ? (
-                              <p className="text-sm text-muted">Ничего не найдено.</p>
-                            ) : (
-                              <div className="flex flex-col gap-2">
-                                {visibleSchema.map(({ field, got }) => renderSchemaRow(field, got))}
-                                {visibleRaw.map((leaf) => renderRawRow(leaf))}
-                              </div>
-                            )}
-                          </>
-                        );
-                      })()}
-                      {(Object.keys(configLeafErrors).length > 0 || configModelError) && (
-                        <p className="text-sm text-error" role="alert">Исправьте ошибки в полях перед сохранением.</p>
-                      )}
-                      <Button
-                        variant="secondary"
-                        onClick={handleSaveConfig}
-                        disabled={
-                          configSaving ||
-                          !configPathsMatch ||
-                          Object.keys(configLeafErrors).length > 0 ||
-                          !!configModelError
-                        }
-                        aria-busy={configSaving}
-                      >
-                        {configSaving ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : null}
-                        {configSaving ? "Сохранение..." : "Сохранить конфиг"}
-                      </Button>
-                      {!configPathsMatch && configValue !== null && (
-                        <p className="text-sm text-muted" role="status">
-                          Путь изменён: дождитесь чтения файла или нажмите «Обновить».
-                        </p>
-                      )}
-                      <p className="text-xs text-muted">
-                        Файл будет переформатирован: порядок ключей и отступы могут измениться. Если Basalt запущен, изменения применятся после перезапуска; сервер может перезаписать файл. Эффективный конфиг передаётся как --config.
-                      </p>
-                      <p className="text-xs text-muted">
-                        Строгий JSON: комментарии // не поддерживаются и будут потеряны при сохранении.
-                      </p>
+                      <section className="rounded-card border border-edge p-card flex flex-col gap-3">
+                        <h2 className="font-medium">Запуск</h2>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center gap-1">
+                            <span className="text-sm text-muted">Путь к исполняемому файлу</span>
+                            <Tooltip content="Путь к бинарю basalt-server. Оставьте пустым для поиска в PATH.">
+                              <Button variant="ghost" size="icon" aria-label="Подсказка: путь к исполняемому файлу" className="h-6 w-6">
+                                <Info className="h-3 w-3" aria-hidden="true" />
+                              </Button>
+                            </Tooltip>
+                          </div>
+                          <div className="flex gap-2">
+                            <Input
+                              type="text"
+                              aria-label="Путь к исполняемому файлу Basalt"
+                              value={settings.basalt_path || ""}
+                              onChange={(e) => setSettings({ ...settings, basalt_path: e.target.value })}
+                              placeholder="basalt-server"
+                              disabled={!settingsLoaded}
+                              className="flex-1"
+                            />
+                            <Button
+                              variant="secondary"
+                              size="icon"
+                              aria-label="Выбрать исполняемый файл"
+                              disabled={!settingsLoaded}
+                              onClick={async () => {
+                                const { open } = await import("@tauri-apps/plugin-dialog");
+                                const file = await open({
+                                  multiple: false,
+                                  filters: navigator.userAgent.includes("Windows")
+                                    ? [{ name: "Executable", extensions: ["exe"] }]
+                                    : undefined,
+                                });
+                                if (file) setSettings({ ...settings, basalt_path: file as string });
+                              }}
+                            >
+                              <FolderOpen className="h-4 w-4" aria-hidden="true" />
+                            </Button>
+                          </div>
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center gap-1">
+                            <span className="text-sm text-muted">Папка с конфигом Basalt (рабочая директория)</span>
+                            <Tooltip content="Рабочая папка, из которой запускается Basalt. Папка, где Basalt ищет свои файлы конфигурации.">
+                              <Button variant="ghost" size="icon" aria-label="Подсказка: папка с конфигом" className="h-6 w-6">
+                                <Info className="h-3 w-3" aria-hidden="true" />
+                              </Button>
+                            </Tooltip>
+                          </div>
+                          <div className="flex gap-2">
+                            <Input
+                              type="text"
+                              aria-label="Папка с конфигом Basalt (рабочая директория)"
+                              value={settings.basalt_config_dir || ""}
+                              onChange={(e) => {
+                                setSettings({ ...settings, basalt_config_dir: e.target.value });
+                                // Choosing a folder means "use <dir>/basalt_config.json".
+                                setConfigPath("");
+                                configLoadedPathRef.current = "";
+                              }}
+                              placeholder="C:\\path\\to\\basalt"
+                              disabled={!settingsLoaded}
+                              className="flex-1"
+                            />
+                            <Button
+                              variant="secondary"
+                              size="icon"
+                              aria-label="Выбрать папку"
+                              disabled={!settingsLoaded}
+                              onClick={async () => {
+                                const { open } = await import("@tauri-apps/plugin-dialog");
+                                const dir = await open({ directory: true });
+                                if (dir) {
+                                  setSettings({ ...settings, basalt_config_dir: dir as string });
+                                  setConfigPath("");
+                                  configLoadedPathRef.current = "";
+                                }
+                              }}
+                            >
+                              <FolderOpen className="h-4 w-4" aria-hidden="true" />
+                            </Button>
+                          </div>
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center gap-1">
+                            <span className="text-sm text-muted">Файл конфига Basalt (--config)</span>
+                            <Tooltip content="Путь к basalt_config.json, который передаётся как --config. Пусто: берётся ручной --config из аргументов или basalt_config.json в папке конфига.">
+                              <Button variant="ghost" size="icon" aria-label="Подсказка: файл конфига Basalt" className="h-6 w-6">
+                                <Info className="h-3 w-3" aria-hidden="true" />
+                              </Button>
+                            </Tooltip>
+                          </div>
+                          <div className="flex gap-2">
+                            <Input
+                              type="text"
+                              aria-label="Файл конфига Basalt (--config)"
+                              value={settings.basalt_config_file || ""}
+                              onChange={(e) => {
+                                setSettings({ ...settings, basalt_config_file: e.target.value });
+                                setConfigPath("");
+                                configLoadedPathRef.current = "";
+                              }}
+                              placeholder="C:\\path\\to\\basalt_config.json"
+                              disabled={!settingsLoaded}
+                              className="flex-1"
+                            />
+                            <Button
+                              variant="secondary"
+                              size="icon"
+                              aria-label="Выбрать файл конфига Basalt"
+                              disabled={!settingsLoaded}
+                              onClick={async () => {
+                                const { open } = await import("@tauri-apps/plugin-dialog");
+                                const file = await open({ multiple: false, filters: [{ name: "JSON", extensions: ["json"] }] });
+                                if (file) {
+                                  setSettings({ ...settings, basalt_config_file: file as string });
+                                  setConfigPath("");
+                                  configLoadedPathRef.current = "";
+                                }
+                              }}
+                            >
+                              <FolderOpen className="h-4 w-4" aria-hidden="true" />
+                            </Button>
+                          </div>
+                        </div>
+                      </section>
                     </>
-                  ) : (
-                    <p className="text-sm text-muted" role="status">Чтение конфига...</p>
                   )}
-                </section>
 
-                <section className="rounded-lg border border-edge p-4 flex flex-col gap-3">
-                  <h2 className="font-medium flex items-center gap-2">
-                    <Network className="h-4 w-4 text-muted" aria-hidden="true" />
-                    Reverse SSH туннель
-                  </h2>
-                  <p className="text-sm text-muted">
-                    Формат remote spec: <code className="text-xs bg-sunken rounded px-1">172.19.0.1:8090:127.0.0.1:8080</code> (удалённый порт:локальный адрес)
-                  </p>
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center gap-1">
-                      <span className="text-sm text-muted">Хосты из ~/.ssh/config</span>
-                      <Tooltip content="Список читается из файла ~/.ssh/config при открытии этого раздела. Выберите хост, чтобы заполнить поля хоста и порта ниже.">
-                        <Button variant="ghost" size="icon" aria-label="Подсказка: хосты из ssh config" className="h-6 w-6">
-                          <Info className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      </Tooltip>
-                    </div>
-                    <Listbox
-                      value={selectedSshHost}
-                      options={sshHosts.map((h) => ({ value: h.name, label: h.name }))}
-                      onChange={handleSelectSshHost}
-                      placeholder="Выбрать хост..."
-                      ariaLabel="Хосты из ~/.ssh/config"
-                      loading={sshHostsLoading}
-                      error={sshHostsError || undefined}
-                      emptyMessage="В ~/.ssh/config нет хостов, заполните вручную"
-                      retryAction={handleRetrySshHosts}
-                      disabled={!settingsLoaded}
-                    />
-                  </div>
-                  <div className="grid grid-cols-3 gap-2">
-                    <div className="col-span-2">
-                      <Input
-                        label="SSH хост (user@host)"
-                        type="text"
-                        value={tunnel.ssh_host}
-                        onChange={(e) => setTunnel({ ...tunnel, ssh_host: e.target.value })}
-                        placeholder="root@167.99.134.201"
-                        disabled={!settingsLoaded}
-                      />
-                    </div>
-                    <Input
-                      label="Порт"
-                      type="number"
-                      value={sshPortStr}
-                      onChange={(e) => setSshPortStr(e.target.value)}
-                      disabled={!settingsLoaded}
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center gap-1">
-                      <span className="text-sm text-muted">Remote spec (-R)</span>
-                      <Tooltip content="Проброс в формате [bind:]remote_port:host:hostport. Пример: 172.19.0.1:8090:127.0.0.1:8080.">
-                        <Button variant="ghost" size="icon" aria-label="Подсказка: remote spec" className="h-6 w-6">
-                          <Info className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      </Tooltip>
-                    </div>
-                    <Input
-                      type="text"
-                      aria-label="Remote spec (-R)"
-                      value={tunnel.remote_spec}
-                      onChange={(e) => setTunnel({ ...tunnel, remote_spec: e.target.value })}
-                      placeholder="172.19.0.1:8090:127.0.0.1:8080"
-                      disabled={!settingsLoaded}
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center gap-1">
-                      <span className="text-sm text-muted">Keepalive (секунды)</span>
-                      <Tooltip content="Интервал ServerAliveInterval для ssh. 0 отключает keepalive. Диапазон 0-3600 секунд.">
-                        <Button variant="ghost" size="icon" aria-label="Подсказка: keepalive" className="h-6 w-6">
-                          <Info className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      </Tooltip>
-                    </div>
-                    <Input
-                      type="number"
-                      id="keepalive-input"
-                      aria-label="Keepalive (секунды)"
-                      value={keepaliveStr}
-                      onChange={(e) => setKeepaliveStr(e.target.value)}
-                      placeholder="30"
-                      disabled={!settingsLoaded}
-                      error={keepaliveError}
-                    />
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-start">
-                    <div className="flex flex-col gap-1">
-                      <div className="flex items-center gap-1">
-                        <span className="text-sm text-muted">Задержка перезапуска (с)</span>
-                        <Tooltip content="Фиксированная пауза между перезапусками ssh. Диапазон 1-3600 секунд.">
-                          <Button variant="ghost" size="icon" aria-label="Подсказка: задержка перезапуска" className="h-6 w-6">
-                            <Info className="h-3 w-3" aria-hidden="true" />
-                          </Button>
-                        </Tooltip>
+                  {group.id === "tunnel" && (
+                    <section className="rounded-card border border-edge p-card flex flex-col gap-3">
+                      <h2 className="font-medium flex items-center gap-2">
+                        <Network className="h-4 w-4 text-muted" aria-hidden="true" />
+                        Reverse SSH туннель
+                      </h2>
+                      <p className="text-sm text-muted">
+                        Формат remote spec: <code className="text-xs bg-sunken rounded px-1">172.19.0.1:8090:127.0.0.1:8080</code> (удалённый порт:локальный адрес)
+                      </p>
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-center gap-1">
+                          <span className="text-sm text-muted">Хосты из ~/.ssh/config</span>
+                          <Tooltip content="Список читается из файла ~/.ssh/config при открытии этого раздела. Выберите хост, чтобы заполнить поля хоста и порта ниже.">
+                            <Button variant="ghost" size="icon" aria-label="Подсказка: хосты из ssh config" className="h-6 w-6">
+                              <Info className="h-3 w-3" aria-hidden="true" />
+                            </Button>
+                          </Tooltip>
+                        </div>
+                        <Listbox
+                          value={selectedSshHost}
+                          options={sshHosts.map((h) => ({ value: h.name, label: h.name }))}
+                          onChange={handleSelectSshHost}
+                          placeholder="Выбрать хост..."
+                          ariaLabel="Хосты из ~/.ssh/config"
+                          loading={sshHostsLoading}
+                          error={sshHostsError || undefined}
+                          emptyMessage="В ~/.ssh/config нет хостов, заполните вручную"
+                          retryAction={handleRetrySshHosts}
+                          disabled={!settingsLoaded}
+                        />
                       </div>
-                      <Input
-                        type="number"
-                        id="restart-delay-input"
-                        aria-label="Задержка перезапуска (с)"
-                        min={1}
-                        max={3600}
-                        value={restartDelayStr}
-                        onChange={(e) => setRestartDelayStr(e.target.value)}
-                        placeholder="10"
-                        disabled={!settingsLoaded}
-                        error={restartDelayError}
-                      />
-                    </div>
-                    <div className="flex flex-col gap-1">
-                      <div className="flex items-center gap-1">
-                        <span className="text-sm text-muted">Максимум попыток (0 = без лимита)</span>
-                        <Tooltip content="Сколько последовательных коротких сессий ssh допускается до остановки. 0 = без лимита. Диапазон 0-1000.">
-                          <Button variant="ghost" size="icon" aria-label="Подсказка: максимум попыток" className="h-6 w-6">
-                            <Info className="h-3 w-3" aria-hidden="true" />
-                          </Button>
-                        </Tooltip>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-start">
+                        <div className="sm:col-span-2">
+                          <Input
+                            label="SSH хост (user@host)"
+                            type="text"
+                            value={tunnel.ssh_host}
+                            onChange={(e) => setTunnel({ ...tunnel, ssh_host: e.target.value })}
+                            placeholder="root@167.99.134.201"
+                            disabled={!settingsLoaded}
+                          />
+                        </div>
+                        <Input
+                          label="Порт"
+                          type="number"
+                          id={settingsFieldDomId("tunnel.ssh_port")}
+                          value={sshPortStr}
+                          onChange={(e) => {
+                            clearFieldError("tunnel.ssh_port");
+                            setSshPortStr(e.target.value);
+                          }}
+                          disabled={!settingsLoaded}
+                          error={errorsByGroup.tunnel?.["tunnel.ssh_port"]}
+                        />
                       </div>
-                      <Input
-                        type="number"
-                        id="restart-max-input"
-                        aria-label="Максимум попыток (0 = без лимита)"
-                        min={0}
-                        max={1000}
-                        value={restartMaxStr}
-                        onChange={(e) => setRestartMaxStr(e.target.value)}
-                        placeholder="0"
-                        disabled={!settingsLoaded}
-                        error={restartMaxError}
-                      />
-                    </div>
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-center gap-1">
+                          <span className="text-sm text-muted">Remote spec (-R)</span>
+                          <Tooltip content="Проброс в формате [bind:]remote_port:host:hostport. Пример: 172.19.0.1:8090:127.0.0.1:8080.">
+                            <Button variant="ghost" size="icon" aria-label="Подсказка: remote spec" className="h-6 w-6">
+                              <Info className="h-3 w-3" aria-hidden="true" />
+                            </Button>
+                          </Tooltip>
+                        </div>
+                        <Input
+                          type="text"
+                          aria-label="Remote spec (-R)"
+                          value={tunnel.remote_spec}
+                          onChange={(e) => setTunnel({ ...tunnel, remote_spec: e.target.value })}
+                          placeholder="172.19.0.1:8090:127.0.0.1:8080"
+                          disabled={!settingsLoaded}
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-center gap-1">
+                          <span className="text-sm text-muted">Keepalive (секунды)</span>
+                          <Tooltip content="Интервал ServerAliveInterval для ssh. 0 отключает keepalive. Диапазон 0-3600 секунд.">
+                            <Button variant="ghost" size="icon" aria-label="Подсказка: keepalive" className="h-6 w-6">
+                              <Info className="h-3 w-3" aria-hidden="true" />
+                            </Button>
+                          </Tooltip>
+                        </div>
+                        <Input
+                          type="number"
+                          id={settingsFieldDomId("tunnel.keepalive_secs")}
+                          aria-label="Keepalive (секунды)"
+                          value={keepaliveStr}
+                          onChange={(e) => {
+                            clearFieldError("tunnel.keepalive_secs");
+                            setKeepaliveStr(e.target.value);
+                          }}
+                          placeholder="30"
+                          disabled={!settingsLoaded}
+                          error={errorsByGroup.tunnel?.["tunnel.keepalive_secs"]}
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-start">
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center gap-1">
+                            <span className="text-sm text-muted">Задержка перезапуска (с)</span>
+                            <Tooltip content="Фиксированная пауза между перезапусками ssh. Диапазон 1-3600 секунд.">
+                              <Button variant="ghost" size="icon" aria-label="Подсказка: задержка перезапуска" className="h-6 w-6">
+                                <Info className="h-3 w-3" aria-hidden="true" />
+                              </Button>
+                            </Tooltip>
+                          </div>
+                          <Input
+                            type="number"
+                            id={settingsFieldDomId("tunnel.restart_delay_secs")}
+                            aria-label="Задержка перезапуска (с)"
+                            min={1}
+                            max={3600}
+                            value={restartDelayStr}
+                            onChange={(e) => {
+                              clearFieldError("tunnel.restart_delay_secs");
+                              setRestartDelayStr(e.target.value);
+                            }}
+                            placeholder="10"
+                            disabled={!settingsLoaded}
+                            error={errorsByGroup.tunnel?.["tunnel.restart_delay_secs"]}
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center gap-1">
+                            <span className="text-sm text-muted">Максимум попыток (0 = без лимита)</span>
+                            <Tooltip content="Сколько последовательных коротких сессий ssh допускается до остановки. 0 = без лимита. Диапазон 0-1000.">
+                              <Button variant="ghost" size="icon" aria-label="Подсказка: максимум попыток" className="h-6 w-6">
+                                <Info className="h-3 w-3" aria-hidden="true" />
+                              </Button>
+                            </Tooltip>
+                          </div>
+                          <Input
+                            type="number"
+                            id={settingsFieldDomId("tunnel.restart_max_attempts")}
+                            aria-label="Максимум попыток (0 = без лимита)"
+                            min={0}
+                            max={1000}
+                            value={restartMaxStr}
+                            onChange={(e) => {
+                              clearFieldError("tunnel.restart_max_attempts");
+                              setRestartMaxStr(e.target.value);
+                            }}
+                            placeholder="0"
+                            disabled={!settingsLoaded}
+                            error={errorsByGroup.tunnel?.["tunnel.restart_max_attempts"]}
+                          />
+                        </div>
+                      </div>
+                    </section>
+                  )}
+
+                  {group.id === "config" && (
+                    <section className="rounded-card border border-edge p-card flex flex-col gap-3">
+                      <h2 className="font-medium">Конфиг Basalt</h2>
+                      <div className="flex flex-col gap-1">
+                        <span className="text-sm text-muted">Файл конфига</span>
+                        <div className="flex flex-wrap gap-2">
+                          <Input
+                            type="text"
+                            aria-label="Файл конфига Basalt"
+                            value={resolvedConfigPath}
+                            onChange={(e) => {
+                              setConfigPath(e.target.value);
+                            }}
+                            placeholder="Выберите basalt_config.json"
+                            disabled={!settingsLoaded}
+                            className="flex-1"
+                          />
+                          <Button variant="secondary" size="icon" aria-label="Выбрать файл конфига" onClick={pickConfigFile} disabled={!settingsLoaded}>
+                            <FolderOpen className="h-4 w-4" aria-hidden="true" />
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              if (resolvedConfigPath) {
+                                configLoadedPathRef.current = "";
+                                void loadConfigFile(resolvedConfigPath);
+                              }
+                            }}
+                            disabled={!resolvedConfigPath || configLoading}
+                            aria-busy={configLoading}
+                          >
+                            <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                            Обновить
+                          </Button>
+                        </div>
+                      </div>
+                      {!resolvedConfigPath ? (
+                        <p className="text-sm text-muted">Укажите папку конфига или выберите файл.</p>
+                      ) : configLoading ? (
+                        <p className="text-sm text-muted" role="status">Чтение конфига...</p>
+                      ) : configError ? (
+                        <p className="text-sm text-error" role="alert">{configError}</p>
+                      ) : configValue !== null ? (
+                        <>
+                          {configDirty && <p className="text-sm text-muted" role="status">Есть несохранённые изменения</p>}
+                          {configVersionMismatch && (
+                            <p className="text-sm text-warning" role="alert">
+                              Версия конфига {String(configVersionGot.value)} не совпадает с вендоренной схемой (2). Сохранение потребует подтверждения.
+                            </p>
+                          )}
+                          {configModelError && (
+                            <p className="text-sm text-error" role="alert">{configModelError}</p>
+                          )}
+                          <Input
+                            type="text"
+                            aria-label="Поиск по ключам конфига"
+                            placeholder="Поиск по ключам и описанию"
+                            value={configSearch}
+                            onChange={(e) => setConfigSearch(e.target.value)}
+                          />
+                          {(() => {
+                            const query = configSearch.trim().toLowerCase();
+                            const schemaRows = configSchemaFields.map((field) => ({
+                              field,
+                              got: getAtPath(configValue, field.segments),
+                            }));
+                            const visibleSchema = schemaRows.filter(({ field, got }) => {
+                              if (query) {
+                                return `${field.path} ${field.label} ${field.hint}`.toLowerCase().includes(query);
+                              }
+                              return configShowAll || got.present;
+                            });
+                            const hiddenCount = schemaRows.filter(({ got }) => !got.present).length;
+                            const visibleRaw = rawConfigLeaves.filter(
+                              (leaf) => !query || leaf.path.toLowerCase().includes(query),
+                            );
+                            return (
+                              <>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-xs text-muted">
+                                    Ключей схемы: {configSchemaFields.length}, показано: {visibleSchema.length + visibleRaw.length}
+                                  </span>
+                                  {!query && hiddenCount > 0 && !configShowAll && (
+                                    <Button
+                                      variant="secondary"
+                                      size="sm"
+                                      onClick={() => setConfigShowAll(true)}
+                                    >
+                                      Показать все ({configSchemaFields.length})
+                                    </Button>
+                                  )}
+                                  {configShowAll && !query && (
+                                    <Button
+                                      variant="secondary"
+                                      size="sm"
+                                      onClick={() => setConfigShowAll(false)}
+                                    >
+                                      Скрыть пустые
+                                    </Button>
+                                  )}
+                                </div>
+                                {visibleSchema.length === 0 && visibleRaw.length === 0 ? (
+                                  <p className="text-sm text-muted">Ничего не найдено.</p>
+                                ) : (
+                                  <div className="flex flex-col gap-2">
+                                    {visibleSchema.map(({ field, got }) => renderSchemaRow(field, got))}
+                                    {visibleRaw.map((leaf) => renderRawRow(leaf))}
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
+                          {(Object.keys(configLeafErrors).length > 0 || configModelError) && (
+                            <p className="text-sm text-error" role="alert">Исправьте ошибки в полях перед сохранением.</p>
+                          )}
+                          <Button
+                            variant="secondary"
+                            onClick={handleSaveConfig}
+                            disabled={
+                              configSaving ||
+                              !configPathsMatch ||
+                              Object.keys(configLeafErrors).length > 0 ||
+                              !!configModelError
+                            }
+                            aria-busy={configSaving}
+                          >
+                            {configSaving ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : null}
+                            {configSaving ? "Сохранение..." : "Сохранить конфиг"}
+                          </Button>
+                          {!configPathsMatch && configValue !== null && (
+                            <p className="text-sm text-muted" role="status">
+                              Путь изменён: дождитесь чтения файла или нажмите «Обновить».
+                            </p>
+                          )}
+                          <p className="text-xs text-muted">
+                            Файл будет переформатирован: порядок ключей и отступы могут измениться. Если Basalt запущен, изменения применятся после перезапуска; сервер может перезаписать файл. Эффективный конфиг передаётся как --config.
+                          </p>
+                          <p className="text-xs text-muted">
+                            Строгий JSON: комментарии // не поддерживаются и будут потеряны при сохранении.
+                          </p>
+                        </>
+                      ) : (
+                        <p className="text-sm text-muted" role="status">Чтение конфига...</p>
+                      )}
+                    </section>
+                  )}
+
+                  {group.id === "models" && (
+                    <section className="rounded-card border border-edge p-card flex flex-col gap-3">
+                      <h2 className="font-medium">Модели</h2>
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-center gap-1">
+                          <span className="text-sm text-muted">Папка моделей</span>
+                          <Tooltip content="Куда качать и где искать .basalt. Пусто = папка загрузок/basalt-models. Basalt должен искать модели в этой папке.">
+                            <Button variant="ghost" size="icon" aria-label="Подсказка: папка моделей" className="h-6 w-6">
+                              <Info className="h-3 w-3" aria-hidden="true" />
+                            </Button>
+                          </Tooltip>
+                        </div>
+                        <div className="flex gap-2">
+                          <Input
+                            type="text"
+                            aria-label="Папка моделей"
+                            value={settings.models_dir || ""}
+                            onChange={(e) => setSettings({ ...settings, models_dir: e.target.value })}
+                            placeholder="Папка загрузок/basalt-models"
+                            disabled={!settingsLoaded}
+                            className="flex-1"
+                          />
+                          <Button
+                            variant="secondary"
+                            size="icon"
+                            aria-label="Выбрать папку моделей"
+                            disabled={!settingsLoaded}
+                            onClick={async () => {
+                              const { open } = await import("@tauri-apps/plugin-dialog");
+                              const dir = await open({ directory: true });
+                              if (dir) setSettings({ ...settings, models_dir: dir as string });
+                            }}
+                          >
+                            <FolderOpen className="h-4 w-4" aria-hidden="true" />
+                          </Button>
+                        </div>
+                        <p className="text-xs text-muted">Пусто: папка загрузок/basalt-models.</p>
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-center gap-1">
+                          <span className="text-sm text-muted">URL health check</span>
+                          <Tooltip content="Адрес, по которому приложение проверяет, отвечает ли Basalt. Обычно http://127.0.0.1:8080/health.">
+                            <Button variant="ghost" size="icon" aria-label="Подсказка: URL health check" className="h-6 w-6">
+                              <Info className="h-3 w-3" aria-hidden="true" />
+                            </Button>
+                          </Tooltip>
+                        </div>
+                        <Input
+                          type="text"
+                          aria-label="URL health check"
+                          value={settings.basalt_url || "http://127.0.0.1:8080/health"}
+                          onChange={(e) => setSettings({ ...settings, basalt_url: e.target.value })}
+                          disabled={!settingsLoaded}
+                        />
+                      </div>
+                    </section>
+                  )}
+
+                  {group.id === "advanced" && (
+                    <>
+                      <section className="rounded-card border border-edge p-card flex flex-col gap-3">
+                        <h2 className="font-medium">API-ключ</h2>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center gap-1">
+                            <span className="text-sm text-muted">API-ключ Basalt</span>
+                            <Tooltip content="Ключ хранится в файле секрета вне config.json и передаётся через временный файл --api-key-file. Поле только для ввода: сохранённый ключ не показывается.">
+                              <Button variant="ghost" size="icon" aria-label="Подсказка: API-ключ Basalt" className="h-6 w-6">
+                                <Info className="h-3 w-3" aria-hidden="true" />
+                              </Button>
+                            </Tooltip>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <div className="min-w-0 flex-1">
+                              <Input
+                                type="password"
+                                id={settingsFieldDomId("basalt_api_key")}
+                                aria-label="API-ключ Basalt"
+                                value={apiKeyInput}
+                                onChange={(e) => {
+                                  const value = e.target.value;
+                                  setApiKeyInput(value);
+                                  if (value && apiKeyClear) setApiKeyClear(false);
+                                }}
+                                placeholder={apiKeyClear ? "Ключ будет очищен" : settings.has_api_key ? "Ключ сохранён" : "sk-..."}
+                                autoComplete="off"
+                                disabled={!settingsLoaded}
+                              />
+                            </div>
+                            {apiKeyClear ? (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={!settingsLoaded}
+                                onClick={() => setApiKeyClear(false)}
+                              >
+                                Отменить очистку
+                              </Button>
+                            ) : (
+                              (settings.has_api_key || apiKeyInput.length > 0) && (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={!settingsLoaded}
+                                  onClick={() => {
+                                    setApiKeyInput("");
+                                    setApiKeyClear(true);
+                                  }}
+                                >
+                                  Очистить ключ
+                                </Button>
+                              )
+                            )}
+                          </div>
+                          {apiKeyClear && (
+                            <p className="text-sm text-warning" role="status">Ключ будет удалён после сохранения.</p>
+                          )}
+                          <p className="text-xs text-muted">
+                            Ключ передаётся только через файл --api-key-file и не попадает в config.json, argv и логи.
+                          </p>
+                        </div>
+                      </section>
+
+                      <section className="rounded-card border border-edge p-card flex flex-col gap-3">
+                        <h2 className="font-medium">Дополнительно</h2>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center gap-1">
+                            <span className="text-sm text-muted">PATH-префикс для запуска (basalt_env_path)</span>
+                            <Tooltip content="Каталоги добавляются в начало PATH при запуске и перезапуске. Несколько путей разделяйте разделителем ОС.">
+                              <Button variant="ghost" size="icon" aria-label="Подсказка: PATH-префикс" className="h-6 w-6">
+                                <Info className="h-3 w-3" aria-hidden="true" />
+                              </Button>
+                            </Tooltip>
+                          </div>
+                          <div className="flex gap-2">
+                            <Input
+                              type="text"
+                              aria-label="PATH-префикс для запуска"
+                              value={settings.basalt_env_path || ""}
+                              onChange={(e) => setSettings({ ...settings, basalt_env_path: e.target.value })}
+                              placeholder={isWindowsHost ? "C:\\venv\\nvidia\\cu13\\bin\\x86_64" : "/opt/venv/bin"}
+                              disabled={!settingsLoaded}
+                              className="flex-1"
+                            />
+                            <Button
+                              variant="secondary"
+                              size="icon"
+                              aria-label="Выбрать папку для PATH-префикса"
+                              disabled={!settingsLoaded}
+                              onClick={async () => {
+                                const { open } = await import("@tauri-apps/plugin-dialog");
+                                const dir = await open({ directory: true });
+                                if (dir) setSettings({ ...settings, basalt_env_path: dir as string });
+                              }}
+                            >
+                              <FolderOpen className="h-4 w-4" aria-hidden="true" />
+                            </Button>
+                          </div>
+                          <p className="text-xs text-muted">
+                            Разделитель путей: {isWindowsHost ? ";" : ":"}. Пример: {isWindowsHost ? "C:\\venv\\nvidia\\cu13\\bin\\x86_64" : "/opt/venv/bin"}.
+                          </p>
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center gap-1">
+                            <span className="text-sm text-muted">Дополнительные аргументы запуска</span>
+                            <Tooltip content={<span>Аргументы передаются бинарю при запуске и авто-перезапуске. Кавычки поддерживаются: <code className="font-mono">--api-key "sk-..."</code>. Путь с пробелами берите в кавычки. Зависит от сборки Basalt.</span>}>
+                              <Button variant="ghost" size="icon" aria-label="Подсказка: дополнительные аргументы запуска" className="h-6 w-6">
+                                <Info className="h-3 w-3" aria-hidden="true" />
+                              </Button>
+                            </Tooltip>
+                          </div>
+                          <Input
+                            type="text"
+                            aria-label="Дополнительные аргументы запуска"
+                            value={settings.basalt_extra_args || ""}
+                            onChange={(e) => setSettings({ ...settings, basalt_extra_args: e.target.value })}
+                            placeholder="--ctx-size 8192 --threads 8"
+                            disabled={!settingsLoaded}
+                          />
+                          <p className="text-xs text-muted">
+                            Кавычки поддерживаются. Путь с пробелами берите в кавычки.
+                          </p>
+                          {manualKeyInArgs && (
+                            <p className="text-sm text-warning" role="alert">
+                              В аргументах указан --api-key: ключ попадает в командную строку и виден в списке процессов.
+                              Перенесите его в поле «API-ключ». Тогда он передаётся через файл.
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <span className="text-sm text-muted">Команда запуска (предпросмотр)</span>
+                          <pre
+                            className="rounded-md border border-edge bg-sunken p-2 text-xs font-mono whitespace-pre-wrap break-all"
+                            aria-live="polite"
+                          >
+                            {previewPending ? "вычисляется..." : freshPreview?.display ?? ""}
+                          </pre>
+                          {previewError && <p className="text-sm text-error" role="alert">{previewError}</p>}
+                          {freshPreview?.used_fallback && (
+                            <p className="text-sm text-warning" role="alert">
+                              Кавычки не закрыты: параметры разобраны без учёта кавычек
+                            </p>
+                          )}
+                          {freshPreview?.ignored_manual_flags?.some((f) => f.startsWith("--api-key")) && (
+                            <p className="text-sm text-warning" role="status">
+                              Ручной ключ в аргументах игнорируется, используется поле
+                            </p>
+                          )}
+                          {freshPreview?.ignored_manual_flags?.includes("--config") && (
+                            <p className="text-sm text-warning" role="status">
+                              Ручной --config игнорируется, используется effective config
+                            </p>
+                          )}
+                          {freshPreview?.redacted && (
+                            <p className="text-xs text-muted">Значение ключа в аргументах заменено на [REDACTED].</p>
+                          )}
+                          <p className="text-xs text-muted">
+                            Эффективный конфиг передаётся как --config; при нём --model и --alias отклоняются.
+                          </p>
+                          {freshPreview && !freshPreview.dir && <p className="text-xs text-muted">cwd наследуется.</p>}
+                          {freshPreview?.dir && !isAbsolutePath(freshPreview.exe) && (
+                            <p className="text-xs text-muted">
+                              На Windows относительный путь exe резолвится от cwd приложения, а не от папки конфига.
+                            </p>
+                          )}
+                        </div>
+                      </section>
+                    </>
+                  )}
                   </div>
-                </section>
+                ))}
               </>
             )}
           </div>
@@ -2544,10 +2834,15 @@ function App() {
 
       {/* Sticky save bar (F-4.1) */}
       {tab === "settings" && (
-        <div className="sticky bottom-0 border-t border-edge bg-page p-3 shrink-0">
+        <div className="border-t border-edge bg-page px-page md:px-page-lg py-3 shrink-0">
           <div className="flex flex-col gap-2">
             {isDirty && (
               <p className="text-sm text-muted" role="status">Есть несохранённые изменения</p>
+            )}
+            {saveError && (
+              <p role="alert" className="text-sm text-error break-words">
+                {SETTINGS_GROUPS.find((g) => g.id === saveError.group)?.label ?? "Настройки"}: {saveError.message}
+              </p>
             )}
             <Button
               onClick={handleSaveSettings}
@@ -2564,6 +2859,111 @@ function App() {
             {!settingsLoaded && !settingsError && (
               <p id="save-disabled-hint" className="text-xs text-muted">Загрузка настроек...</p>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Status line: outside scrollable main, visible on every tab */}
+      <footer
+        aria-label="Статус"
+        className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-edge bg-page px-page md:px-page-lg py-2 text-xs font-mono text-muted shrink-0"
+      >
+        <span className="min-w-0 break-words">
+          Basalt: {serverUi.label}
+        </span>
+        <span className="min-w-0 break-words">
+          Туннель: {tunnelUi.label}
+        </span>
+        {displayedModel && (
+          <span className="min-w-0 break-all">Модель: {modelStem(displayedModel)}</span>
+        )}
+        <Button
+          ref={logsButtonRef}
+          variant="ghost"
+          size="sm"
+          className="ml-auto"
+          aria-expanded={logsOpen}
+          aria-controls="logs-drawer"
+          onClick={openLogsDrawer}
+        >
+          Логи
+        </Button>
+      </footer>
+
+      {logsOpen && (
+        <div
+          className="fixed inset-0 z-[70] flex justify-end bg-[var(--color-surface-overlay)]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeLogsDrawer();
+          }}
+        >
+          <div
+            ref={logsDialogRef}
+            id="logs-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="logs-drawer-title"
+            tabIndex={-1}
+            className="flex h-full w-full max-w-xl flex-col gap-3 border-l border-edge bg-card p-card shadow-[var(--shadow-xl)]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 id="logs-drawer-title" className="text-lg font-semibold">Логи</h2>
+              <Button variant="ghost" size="icon" aria-label="Закрыть логи" onClick={closeLogsDrawer}>
+                <X className="h-4 w-4" aria-hidden="true" />
+              </Button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                aria-label="Копировать логи"
+                disabled={logLines.length === 0}
+                onClick={handleCopyLogs}
+              >
+                Копировать
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                aria-label="Очистить логи"
+                disabled={logLines.length === 0}
+                onClick={handleClearLogs}
+              >
+                Очистить
+              </Button>
+            </div>
+            {logError && (
+              <div role="alert" className="rounded-md border border-error bg-sunken p-card flex flex-wrap items-center gap-2">
+                <p className="text-sm text-error flex-1 min-w-0">{logError}</p>
+                <Button variant="secondary" size="sm" onClick={retryLogs}>
+                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                  Повторить
+                </Button>
+              </div>
+            )}
+            {logLoading && logLines.length === 0 && !logError ? (
+              <p className="text-sm text-muted" role="status">Загрузка логов...</p>
+            ) : logLines.length === 0 && !logError ? (
+              <div className="rounded-md border border-edge bg-sunken p-card" role="status">
+                <p className="text-sm text-muted">
+                  {serverUi.external ? "Basalt запущен вне приложения: его stdout/stderr недоступны; логов приложения-обёртки нет" : "Логов пока нет"}
+                </p>
+              </div>
+            ) : logLines.length > 0 ? (
+              <div
+                ref={logContainerRef}
+                onScroll={handleLogScroll}
+                tabIndex={0}
+                role="log"
+                aria-live="off"
+                aria-label="Строки логов"
+                className="min-h-0 flex-1 overflow-auto rounded-md border border-edge bg-sunken p-card font-mono text-xs whitespace-pre-wrap break-all"
+              >
+                {logLines.map((line) => (
+                  <div key={line.id}>{formatLogLine(line)}</div>
+                ))}
+              </div>
+            ) : null}
           </div>
         </div>
       )}

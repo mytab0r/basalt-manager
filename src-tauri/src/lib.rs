@@ -8,8 +8,48 @@ use tokio::process::{Child, Command};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use serde::{Deserialize, Serialize};
 
+// Only read on Windows (CREATE_NO_WINDOW); kept visible on every target.
+#[allow(dead_code)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+trait HideConsole {
+    fn hide_console(&mut self);
+}
+
+impl HideConsole for Command {
+    fn hide_console(&mut self) {
+        #[cfg(not(windows))]
+        let _ = self;
+        #[cfg(windows)]
+        self.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+impl HideConsole for std::process::Command {
+    fn hide_console(&mut self) {
+        #[cfg(not(windows))]
+        let _ = self;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            self.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+}
+
+fn hide_console_window<T: HideConsole>(cmd: &mut T) {
+    cmd.hide_console();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let logs = Arc::new(Mutex::new(LogBuffer::new()));
+    let secrets = Arc::new(RwLock::new(Vec::new()));
+    let logger = Logger { logs: logs.clone(), secrets: secrets.clone() };
+    let config_path = config_path().unwrap_or_else(|_| PathBuf::from("config.json"));
+    let secret_path = secret_path_for_config(&config_path);
+    let settings = SettingsStore::load(&config_path, &secret_path, &logger);
+
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
@@ -17,17 +57,20 @@ pub fn run() {
         .manage(AppState {
             basalt: Arc::new(Mutex::new(BasaltState::default())),
             tunnel: Arc::new(Mutex::new(TunnelState::default())),
-            logs: Arc::new(Mutex::new(LogBuffer::new())),
-            secrets: Arc::new(RwLock::new(Vec::new())),
+            logs,
+            secrets,
+            settings: Arc::new(Mutex::new(settings)),
             config_backups: Arc::new(Mutex::new(HashSet::new())),
         })
         .invoke_handler(tauri::generate_handler![
             start_basalt,
             stop_basalt,
             get_basalt_status,
+            get_server_info,
             start_tunnel,
             stop_tunnel,
             get_tunnel_status,
+            get_tunnel_state,
             search_models,
             get_model_info,
             download_model,
@@ -48,6 +91,21 @@ pub fn run() {
             clear_logs,
         ])
         .setup(|app| {
+            if let Some(state) = app.try_state::<AppState>() {
+                let corrupted = {
+                    let store = state.settings.lock().unwrap();
+                    store.corrupted_backup.as_ref().map(|bak| {
+                        format!(
+                            "Конфиг повреждён: {}. Резервная копия: {}",
+                            store.config_path.display(),
+                            bak.display()
+                        )
+                    })
+                };
+                if let Some(message) = corrupted {
+                    app.emit("config-corrupted", message).ok();
+                }
+            }
             if let Some(base) = dirs::config_dir() {
                 let run_dir = base.join("basalt-manager").join("run");
                 cleanup_stale_key_files(&run_dir, SystemTime::now(), std::process::id());
@@ -125,6 +183,7 @@ struct BasaltState {
     url: Option<String>,
     /// Per-PID api-key file written for the current launch, removed on cleanup.
     key_file: Option<PathBuf>,
+    last_error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -144,12 +203,22 @@ struct TunnelState {
     /// True from `start_tunnel` until stop/failure, including the restart backoff
     /// window. Guards a second supervisor and keeps Stop available.
     active: bool,
+    /// True during the 2s probe window: status is read-only and reports "starting".
+    starting: bool,
     /// Launch config captured at start; the supervisor relaunches from this,
     /// not from the (possibly unsaved) disk config.
     launch: Option<TunnelLaunch>,
     /// Generation id; incremented on start and stop. A stale supervisor exits
     /// when its id no longer matches, so Stop + immediate Start cannot race.
     session_id: u64,
+    /// Current failure streak / attempt count in the active series.
+    attempts: u32,
+    /// When the supervisor will next retry (while restarting in delay).
+    next_retry_at: Option<Instant>,
+    /// Last redacted failure (spawn error or ssh stderr).
+    last_error: Option<String>,
+    /// Terminal failure: max restart attempts exhausted.
+    failed: bool,
 }
 
 /// A relaunch that dies sooner than this is a host-down flap, not a recovered
@@ -171,6 +240,9 @@ fn tunnel_next_attempt(attempts: u32, session: Duration) -> u32 {
 /// A tunnel is running only while its ssh child is alive; a dead child is
 /// cleared so it never reads as running. The supervisor owns relaunch.
 fn tunnel_running(state: &mut TunnelState) -> bool {
+    if state.starting {
+        return state.child.is_some();
+    }
     let alive = match state.child.as_mut() {
         Some(child) => matches!(child.try_wait(), Ok(None)),
         None => false,
@@ -201,8 +273,16 @@ struct AppState {
     logs: Arc<Mutex<LogBuffer>>,
     /// Shared secret list for log redaction; drain reads it live.
     secrets: Arc<RwLock<Vec<String>>>,
+    /// Single owner of config.json, secrets/api_key and migration state.
+    settings: Arc<Mutex<SettingsStore>>,
     /// Canonical paths already backed up once this session (`.bak` per path).
     config_backups: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl AppState {
+    fn logger(&self) -> Logger {
+        Logger { logs: self.logs.clone(), secrets: self.secrets.clone() }
+    }
 }
 
 /// Redact secrets/hosts from a stderr line before it is logged or buffered.
@@ -221,10 +301,12 @@ const LOG_CAP: usize = 2000;
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct LogLine {
+    pub id: u64,
     pub seq: u64,
     pub source: String,
     pub stream: String,
     pub text: String,
+    pub count: u64,
 }
 
 struct LogBuffer {
@@ -238,13 +320,23 @@ impl LogBuffer {
     }
 
     fn push(&mut self, source: &str, stream: &str, text: String) {
+        if let Some(tail) = self.lines.back_mut() {
+            if tail.source == source && tail.stream == stream && tail.text == text {
+                tail.count += 1;
+                tail.seq = self.next_seq;
+                self.next_seq += 1;
+                return;
+            }
+        }
         let seq = self.next_seq;
         self.next_seq += 1;
         self.lines.push_back(LogLine {
+            id: seq,
             seq,
             source: source.to_string(),
             stream: stream.to_string(),
             text,
+            count: 1,
         });
         while self.lines.len() > LOG_CAP {
             self.lines.pop_front();
@@ -261,6 +353,57 @@ impl LogBuffer {
     /// Clear lines without resetting seq, so polling clients keep their cursor.
     fn clear(&mut self) {
         self.lines.clear();
+    }
+}
+
+/// Buffered logger: redacts against the live secret snapshot before pushing.
+#[derive(Clone)]
+struct Logger {
+    logs: Arc<Mutex<LogBuffer>>,
+    secrets: Arc<RwLock<Vec<String>>>,
+}
+
+impl Logger {
+    fn line(&self, source: &str, stream: &str, text: &str) -> String {
+        let snapshot = self.secrets.read().unwrap().clone();
+        let redacted = redact_log_line(text, &snapshot);
+        self.logs.lock().unwrap().push(source, stream, redacted.clone());
+        redacted
+    }
+
+    fn app(&self, stream: &str, msg: impl AsRef<str>) {
+        let redacted = self.line("app", stream, msg.as_ref());
+        eprintln!("{}", redacted);
+    }
+
+    fn set_secrets(&self, values: Vec<String>) {
+        *self.secrets.write().unwrap() = values;
+    }
+}
+
+fn redact_text(logger: &Logger, text: &str) -> String {
+    let snapshot = logger.secrets.read().unwrap().clone();
+    redact_log_line(text, &snapshot)
+}
+
+/// Event sink: production forwards to the Tauri app, tests record.
+#[derive(Clone)]
+struct Events(Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>);
+
+impl Events {
+    fn noop() -> Self {
+        Events(Arc::new(|_, _| {}))
+    }
+
+    fn from_app(app: &AppHandle) -> Self {
+        let app = app.clone();
+        Events(Arc::new(move |event, payload| {
+            app.emit(event, payload).ok();
+        }))
+    }
+
+    fn emit(&self, event: &str, payload: serde_json::Value) {
+        (self.0)(event, payload);
     }
 }
 
@@ -294,41 +437,74 @@ fn redact_log_line(line: &str, secrets: &[String]) -> String {
     out
 }
 
-async fn drain_stream<R>(reader: R, logs: Arc<Mutex<LogBuffer>>, secrets: Arc<RwLock<Vec<String>>>, source: &'static str, stream: &'static str)
-where
+async fn drain_stream<R>(
+    reader: R,
+    logger: Logger,
+    source: &'static str,
+    stream: &'static str,
+    last_stderr: Option<Arc<Mutex<Option<String>>>>,
+) where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let snapshot = secrets.read().unwrap().clone();
-        let redacted = redact_log_line(&line, &snapshot);
+        let redacted = logger.line(source, stream, &line);
         if stream == "stderr" {
             eprintln!("{}", redacted);
+            if let Some(last) = &last_stderr {
+                if !redacted.trim().is_empty() {
+                    *last.lock().unwrap() = Some(redacted);
+                }
+            }
         }
-        logs.lock().unwrap().push(source, stream, redacted);
     }
+}
+
+struct DrainHandles {
+    stdout: Option<tokio::task::JoinHandle<()>>,
+    stderr: Option<tokio::task::JoinHandle<()>>,
+    last_stderr: Arc<Mutex<Option<String>>>,
 }
 
 /// Drain stdout+stderr of a child into the log ring buffer. Stderr also echoes
 /// to eprintln; stdout only goes to the buffer. Source is "basalt" or "ssh".
-fn spawn_log_drain(
+fn spawn_log_drain_handles(child: &mut Child, logger: Logger, source: &'static str) -> DrainHandles {
+    spawn_log_drain_handles_with(child, logger, source, Arc::new(Mutex::new(None)))
+}
+
+fn spawn_log_drain_handles_with(
     child: &mut Child,
-    logs: Arc<Mutex<LogBuffer>>,
-    secrets: Arc<RwLock<Vec<String>>>,
+    logger: Logger,
     source: &'static str,
-) {
-    if let Some(stdout) = child.stdout.take() {
-        let (logs, secrets) = (logs.clone(), secrets.clone());
+    last_stderr: Arc<Mutex<Option<String>>>,
+) -> DrainHandles {
+    let stdout = child.stdout.take().map(|stdout| {
+        let logger = logger.clone();
         tokio::spawn(async move {
-            drain_stream(stdout, logs, secrets, source, "stdout").await;
-        });
-    }
-    if let Some(stderr) = child.stderr.take() {
-        let (logs, secrets) = (logs.clone(), secrets.clone());
+            drain_stream(stdout, logger, source, "stdout", None).await;
+        })
+    });
+    let stderr = child.stderr.take().map(|stderr| {
+        let logger = logger.clone();
+        let last = last_stderr.clone();
         tokio::spawn(async move {
-            drain_stream(stderr, logs, secrets, source, "stderr").await;
-        });
-    }
+            drain_stream(stderr, logger, source, "stderr", Some(last)).await;
+        })
+    });
+    DrainHandles { stdout, stderr, last_stderr }
+}
+
+fn spawn_log_drain(child: &mut Child, logger: Logger, source: &'static str) {
+    let _ = spawn_log_drain_handles(child, logger, source);
+}
+
+fn spawn_log_drain_shared(
+    child: &mut Child,
+    logger: Logger,
+    source: &'static str,
+    last_stderr: Arc<Mutex<Option<String>>>,
+) -> DrainHandles {
+    spawn_log_drain_handles_with(child, logger, source, last_stderr)
 }
 
 /// Refuse Start while a process runs or the supervisor is in restart backoff:
@@ -365,15 +541,17 @@ fn reap_basalt(state: &mut BasaltState) -> Option<std::io::Result<std::process::
 #[tauri::command]
 async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_json::Value) -> Result<String, String> {
     // Start and preview share launch_config: the argv/cwd shown is the argv/cwd spawned.
-    let launch = launch_config(&config);
+    let effective = state.settings.lock().unwrap().effective_config(&config);
+    let launch = launch_config(&effective);
     reject_launch_model_args(&launch)?;
     let exe = launch.exe;
     let config_dir = launch.dir;
     let config_dir = config_dir.as_deref();
     let env_path = launch.env_path.clone();
+    let logger = state.logger();
 
     // Validate basalt_url before any request (SSRF mitigation)
-    let url = config
+    let url = effective
         .get("basalt_url")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
@@ -407,12 +585,14 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
         None
     };
 
-    set_secrets_from_config(&state.secrets, &config);
+    set_secrets_from_effective(&state.secrets, &effective);
 
     basalt.manually_stopped = false;
+    basalt.last_error = None;
     basalt.url = Some(url.to_string());
 
     let mut cmd = Command::new(&exe);
+    hide_console_window(&mut cmd);
     cmd.args(&args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -426,14 +606,16 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
+            let msg = format!("Не удалось запустить Basalt ({}): {}", exe, e);
+            basalt.last_error = Some(redact_text(&logger, &msg));
             drop(basalt);
             remove_key_file(key_file.as_deref());
-            return Err(format!("Не удалось запустить Basalt ({}): {}", exe, e));
+            return Err(msg);
         }
     };
 
     // Drain stdout+stderr to the log ring buffer.
-    spawn_log_drain(&mut child, state.logs.clone(), state.secrets.clone(), "basalt");
+    spawn_log_drain(&mut child, logger.clone(), "basalt");
 
     let pid = child.id();
     basalt.child = Some(child);
@@ -450,9 +632,9 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
     let restart_exe = exe.clone();
     let restart_dir = config_dir.map(String::from);
     let restart_args = args.clone();
-    let restart_logs = state.logs.clone();
     let restart_secrets = state.secrets.clone();
-    let restart_secret_values = secrets_from_config(&config);
+    let restart_secret_values = secrets_from_effective(&effective);
+    let monitor_logger = logger.clone();
 
     tokio::spawn(async move {
         // Poll the shared child instead of taking it: stop/status/tray must still
@@ -475,7 +657,8 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
                 Ok(exit_status) => {
                     if !basalt.manually_stopped {
                         basalt.restart_count += 1;
-                        eprintln!("Basalt crashed (exit code: {:?}), restart #{}", exit_status.code(), basalt.restart_count);
+                        monitor_logger.app("stderr", format!("Basalt crashed (exit code: {:?}), restart #{}", exit_status.code(), basalt.restart_count));
+                        basalt.last_error = Some(redact_text(&monitor_logger, &format!("Process crashed with code {:?}", exit_status.code())));
                         app_clone.emit("basalt-crashed", format!("Process crashed with code {:?}", exit_status.code())).ok();
                         true
                     } else {
@@ -486,7 +669,8 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
                 }
                 Err(e) => {
                     if !basalt.manually_stopped {
-                        eprintln!("Basalt error: {}", e);
+                        monitor_logger.app("stderr", format!("Basalt error: {}", e));
+                        basalt.last_error = Some(redact_text(&monitor_logger, &format!("Process error: {}", e)));
                         app_clone.emit("basalt-crashed", format!("Process error: {}", e)).ok();
                         true
                     } else {
@@ -518,6 +702,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
 
                 *restart_secrets.write().unwrap() = restart_secret_values.clone();
                 let mut restart_cmd = Command::new(&restart_exe);
+                hide_console_window(&mut restart_cmd);
                 restart_cmd.args(&restart_args)
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
@@ -530,7 +715,7 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
                 match restart_cmd.spawn()
                 {
                     Ok(mut new_child) => {
-                        spawn_log_drain(&mut new_child, restart_logs.clone(), restart_secrets.clone(), "basalt");
+                        spawn_log_drain(&mut new_child, monitor_logger.clone(), "basalt");
                         let mut b = basalt_clone.lock().unwrap();
                         // A child already there means Stop+Start raced our spawn:
                         // kill ours and leave theirs (and its monitor) alone.
@@ -542,13 +727,14 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
                         b.child = Some(new_child);
                         b.started_at = Some(Instant::now());
                         b.restart_count = 0;
-                        eprintln!("Basalt restarted successfully after {} attempts", attempts + 1);
+                        b.last_error = None;
+                        monitor_logger.app("stderr", format!("Basalt restarted successfully after {} attempts", attempts + 1));
                         update_tray_icon(&app_clone, "tray-running").ok();
                         app_clone.emit("basalt-restarted", "").ok();
                         break;
                     }
                     Err(e) => {
-                        eprintln!("Restart attempt {} failed: {}", attempts + 1, e);
+                        monitor_logger.app("stderr", format!("Restart attempt {} failed: {}", attempts + 1, e));
                         attempts += 1;
                         delay = (delay * 2).min(max_delay);
                     }
@@ -556,10 +742,11 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
             }
 
             if attempts >= 10 {
-                eprintln!("Basalt: max restart attempts reached");
+                monitor_logger.app("stderr", "Basalt: max restart attempts reached");
                 {
                     let mut b = basalt_clone.lock().unwrap();
                     b.active = false;
+                    b.last_error = Some("Max restart attempts reached".to_string());
                     take_and_cleanup_key_file(&mut b);
                 }
                 update_tray_icon(&app_clone, "tray-stopped").ok();
@@ -580,6 +767,7 @@ async fn stop_basalt(state: State<'_, AppState>) -> Result<String, String> {
         basalt.active = false;
         basalt.manually_stopped = true;
         basalt.started_at = None;
+        basalt.last_error = None;
         (basalt.child.take(), was_active, basalt.key_file.take())
     }; // guard dropped before await
 
@@ -675,7 +863,11 @@ async fn get_basalt_status(app: AppHandle, state: State<'_, AppState>) -> Result
     // Status distinguishes spawned vs external via health check.
     let _ = app;
     let saved_url = state.basalt.lock().unwrap().url.clone();
-    let disk = if saved_url.is_none() { load_config() } else { serde_json::json!({}) };
+    let disk = if saved_url.is_none() {
+        state.settings.lock().unwrap().config().clone()
+    } else {
+        serde_json::json!({})
+    };
     let url = status_url(saved_url.as_deref(), &disk);
 
     let (spawned, uptime) = {
@@ -689,18 +881,94 @@ async fn get_basalt_status(app: AppHandle, state: State<'_, AppState>) -> Result
     Ok(basalt_status_line(spawned, health_ok, uptime))
 }
 
-fn parse_tunnel_range(tunnel: Option<&serde_json::Value>, key: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
+fn build_server_info(
+    spawned: bool,
+    health_ok: bool,
+    pid: Option<u32>,
+    uptime_secs: u64,
+    url: String,
+    selected_model: Option<String>,
+    last_error: Option<String>,
+) -> serde_json::Value {
+    let external = health_ok && !spawned;
+    let state = if spawned && health_ok {
+        "running"
+    } else if external {
+        "external"
+    } else if spawned {
+        "offline"
+    } else {
+        "stopped"
+    };
+    serde_json::json!({
+        "state": state,
+        "spawned": spawned,
+        "external": external,
+        "health_ok": health_ok,
+        "pid": pid,
+        "uptime_secs": uptime_secs,
+        "url": url,
+        "selected_model": selected_model,
+        "logs_available": spawned,
+        "last_error": last_error,
+    })
+}
+
+#[tauri::command]
+async fn get_server_info(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let (saved_url, spawned, uptime, pid, last_error) = {
+        let b = state.basalt.lock().unwrap();
+        let (spawned, uptime) = basalt_status_snapshot(&b);
+        (
+            b.url.clone(),
+            spawned,
+            uptime,
+            b.child.as_ref().and_then(|c| c.id()),
+            b.last_error.clone(),
+        )
+    };
+    let config = state.settings.lock().unwrap().config().clone();
+    let url = status_url(saved_url.as_deref(), &config);
+    let selected_model = config
+        .get("selected_model")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let health_ok = basalt_health_ok(&url).await;
+    Ok(build_server_info(
+        spawned,
+        health_ok,
+        pid,
+        uptime,
+        url,
+        selected_model,
+        last_error,
+    ))
+}
+
+fn parse_u64_field(
+    tunnel: Option<&serde_json::Value>,
+    key: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+    label: &str,
+) -> Result<u64, String> {
     let Some(value) = tunnel.and_then(|t| t.get(key)) else {
         return Ok(default);
     };
     let Some(n) = value.as_u64() else {
-        return Err(format!("Некорректное значение {}: ожидалось целое число от {} до {}", key, min, max));
+        let suffix = if label.is_empty() { String::new() } else { format!(" ({})", label) };
+        return Err(format!(
+            "Некорректное значение {}: ожидалось целое число от {} до {}{}",
+            key, min, max, suffix
+        ));
     };
     if n < min || n > max {
-        if min == 1 && n == 0 {
-            return Err(format!("Некорректное значение {}: минимум 1 с", key));
-        }
-        return Err(format!("Некорректное значение {}: {} (должно быть от {} до {})", key, n, min, max));
+        let suffix = if label.is_empty() { String::new() } else { format!(", {}", label) };
+        return Err(format!(
+            "Некорректное значение {}: {} (должно быть от {} до {}{})",
+            key, n, min, max, suffix
+        ));
     }
     Ok(n)
 }
@@ -715,10 +983,7 @@ fn parse_tunnel_launch(config: &serde_json::Value) -> Result<TunnelLaunch, Strin
     if host.starts_with('-') {
         return Err(format!("Некорректный SSH-хост туннеля: '{}'", host));
     }
-    let port = tunnel
-        .and_then(|t| t.get("ssh_port"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(22);
+    let port = parse_u64_field(tunnel, "ssh_port", 22, 1, 65535, "порт SSH")?;
     let remote = tunnel
         .and_then(|t| t.get("remote_spec"))
         .and_then(|v| v.as_str())
@@ -726,12 +991,9 @@ fn parse_tunnel_launch(config: &serde_json::Value) -> Result<TunnelLaunch, Strin
         .ok_or("Укажите remote spec туннеля в настройках")?;
     validate_remote_spec(remote)?;
     validate_port(port)?;
-    let keepalive = tunnel
-        .and_then(|t| t.get("keepalive_secs"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(30);
-    let delay_secs = parse_tunnel_range(tunnel, "restart_delay_secs", 10, 1, 3600)?;
-    let max_attempts = parse_tunnel_range(tunnel, "restart_max_attempts", 0, 0, 1000)?;
+    let keepalive = parse_u64_field(tunnel, "keepalive_secs", 30, 0, 3600, "сек")?;
+    let delay_secs = parse_u64_field(tunnel, "restart_delay_secs", 10, 1, 3600, "сек")?;
+    let max_attempts = parse_u64_field(tunnel, "restart_max_attempts", 0, 0, 1000, "попыток")?;
     Ok(TunnelLaunch { host: host.to_string(), port, remote: remote.to_string(), keepalive, delay_secs, max_attempts })
 }
 
@@ -760,6 +1022,7 @@ fn ssh_args(launch: &TunnelLaunch) -> Vec<String> {
 
 fn spawn_ssh(launch: &TunnelLaunch) -> std::io::Result<Child> {
     let mut cmd = Command::new("ssh");
+    hide_console_window(&mut cmd);
     cmd.args(ssh_args(launch))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -767,134 +1030,363 @@ fn spawn_ssh(launch: &TunnelLaunch) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
-#[tauri::command]
-async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_json::Value) -> Result<String, String> {
-    // One source of truth: launch from the config the UI shows, not the disk copy.
-    let launch = parse_tunnel_launch(&config)?;
+const TUNNEL_START_PROBE: Duration = Duration::from_millis(2000);
 
-    let mut tunnel = state.tunnel.lock().unwrap();
-    // `active` also covers the restart-backoff window, where `child` is None.
-    if tunnel.active || tunnel.child.is_some() {
-        return Err("Туннель уже запущен".to_string());
-    }
-    tunnel.session_id = tunnel.session_id.wrapping_add(1);
-    let my_session = tunnel.session_id;
+fn tunnel_after_session(failures: u32, in_streak: bool, session: Duration) -> (u32, bool) {
+    let failures = tunnel_next_attempt(failures, session);
+    let in_streak = if session >= TUNNEL_HEALTHY_SESSION { false } else { in_streak };
+    (failures, in_streak)
+}
 
-    let mut child = spawn_ssh(&launch).map_err(|e| format!("Не удалось запустить ssh: {}", e))?;
-
-    spawn_log_drain(&mut child, state.logs.clone(), state.secrets.clone(), "ssh");
-
-    let pid = child.id();
-    tunnel.child = Some(child);
-    tunnel.started_at = Some(Instant::now());
-    tunnel.active = true;
-    tunnel.launch = Some(launch.clone());
-    drop(tunnel);
-
-    // Keepalive supervisor: restart ssh on drop, like the user's PowerShell loop.
-    // Fixed delay + consecutive-short-session limit from TunnelLaunch.
-    let tunnel_clone = Arc::clone(&state.tunnel);
-    let app_clone = app.clone();
-    let supervisor_logs = state.logs.clone();
-    let supervisor_secrets = state.secrets.clone();
-    let launch = launch.clone();
-    tokio::spawn(async move {
-        let mut failures: u32 = 0;
-        // Set on every successful spawn; only a long enough session resets the
-        // failure streak (the spawn itself succeeds on an unreachable host).
-        let mut spawned_at = Some(Instant::now());
+async fn tunnel_supervisor_with<F>(
+    tunnel_clone: Arc<Mutex<TunnelState>>,
+    my_session: u64,
+    spawn_fn: F,
+    launch: TunnelLaunch,
+    logger: Logger,
+    events: Events,
+    spawn_instant: Instant,
+    mut initial_stderr_handle: Option<tokio::task::JoinHandle<()>>,
+    mut last_stderr: Arc<Mutex<Option<String>>>,
+    poll: Duration,
+) where
+    F: Fn(&TunnelLaunch) -> std::io::Result<Child> + Send + Sync + 'static,
+{
+    let mut failures: u32 = 0;
+    let mut in_streak = false;
+    let mut stderr_handle: Option<tokio::task::JoinHandle<()>> = None;
+    // Set on every successful spawn; only a long enough session resets the
+    // failure streak (the spawn itself succeeds on an unreachable host).
+    let mut spawned_at = Some(spawn_instant);
+    loop {
+        // Wait for the current child to exit (or for Stop to be requested).
         loop {
-            // Wait for the current child to exit (or for Stop to be requested).
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(poll).await;
+            let mut guard = tunnel_clone.lock().unwrap();
+            if !tunnel_session_valid(&guard, my_session) {
+                return;
+            }
+            let exited = match guard.child.as_mut() {
+                Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
+                None => true,
+            };
+            if exited {
+                guard.child = None;
+                break;
+            }
+        }
+        logger.app("stderr", "Туннель: соединение потеряно");
+        // The first session's drain task came from start_tunnel_with; joining it
+        // before the read is what makes the stderr tail deterministic.
+        if let Some(h) = stderr_handle.take().or(initial_stderr_handle.take()) {
+            let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+        }
+        let stderr_tail = last_stderr.lock().unwrap().clone()
+            .filter(|t| !t.trim().is_empty());
+        *last_stderr.lock().unwrap() = None;
+
+        let session = spawned_at.map(|t| t.elapsed()).unwrap_or_default();
+        let healthy = session >= TUNNEL_HEALTHY_SESSION;
+        let (new_failures, new_streak) = tunnel_after_session(failures, in_streak, session);
+        failures = new_failures;
+        in_streak = new_streak;
+        {
+            let mut guard = tunnel_clone.lock().unwrap();
+            if tunnel_session_valid(&guard, my_session) {
+                guard.attempts = failures;
+                if healthy {
+                    guard.next_retry_at = None;
+                    guard.last_error = None;
+                    guard.failed = false;
+                } else if let Some(tail) = stderr_tail {
+                    guard.last_error = Some(tail);
+                }
+            }
+        }
+
+        loop {
+            {
+                let guard = tunnel_clone.lock().unwrap();
+                if !tunnel_session_valid(&guard, my_session) {
+                    return;
+                }
+            }
+            if launch.max_attempts > 0 && failures as u64 >= launch.max_attempts {
+                events.emit(
+                    "tunnel-restart-failed",
+                    serde_json::json!({"attempts": failures, "delay_secs": launch.delay_secs}),
+                );
+                let failed_msg = format!("Туннель: попытки исчерпаны ({})", failures);
+                logger.app("stderr", &failed_msg);
+                let mut guard = tunnel_clone.lock().unwrap();
+                if guard.session_id == my_session {
+                    guard.active = false;
+                    guard.starting = false;
+                    guard.started_at = None;
+                    guard.launch = None;
+                    guard.attempts = failures;
+                    guard.next_retry_at = None;
+                    guard.last_error = Some(redact_text(&logger, &failed_msg));
+                    guard.failed = true;
+                }
+                return;
+            }
+            if !in_streak {
+                events.emit(
+                    "tunnel-restarting",
+                    serde_json::json!({"delay_secs": launch.delay_secs, "attempts": failures}),
+                );
+                in_streak = true;
+            }
+            {
                 let mut guard = tunnel_clone.lock().unwrap();
                 if !tunnel_session_valid(&guard, my_session) {
                     return;
                 }
-                let exited = match guard.child.as_mut() {
-                    Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
-                    None => true,
-                };
-                if exited {
-                    guard.child = None;
+                guard.attempts = failures;
+                guard.next_retry_at = Some(Instant::now() + Duration::from_secs(launch.delay_secs));
+            }
+
+            // Fixed delay in 1s slices so Stop interrupts it within a second.
+            let mut stopped = false;
+            for _ in 0..launch.delay_secs {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if !tunnel_session_valid(&tunnel_clone.lock().unwrap(), my_session) {
+                    stopped = true;
                     break;
                 }
             }
-
-            let session = spawned_at.map(|t| t.elapsed()).unwrap_or_default();
-            failures = tunnel_next_attempt(failures, session);
-
-            loop {
-                {
-                    let guard = tunnel_clone.lock().unwrap();
-                    if !tunnel_session_valid(&guard, my_session) {
-                        return;
-                    }
+            if stopped {
+                return;
+            }
+            {
+                let mut guard = tunnel_clone.lock().unwrap();
+                if !tunnel_session_valid(&guard, my_session) {
+                    return;
                 }
-                if launch.max_attempts > 0 && failures as u64 >= launch.max_attempts {
-                    app_clone
-                        .emit(
-                            "tunnel-restart-failed",
-                            serde_json::json!({"attempts": failures, "delay_secs": launch.delay_secs}),
-                        )
-                        .ok();
+                guard.next_retry_at = None;
+            }
+
+            match spawn_fn(&launch) {
+                Ok(mut c) => {
+                    let pid = c.id();
+                    let fresh_last = Arc::new(Mutex::new(None));
+                    last_stderr = fresh_last.clone();
+                    let handles = spawn_log_drain_shared(&mut c, logger.clone(), "ssh", fresh_last);
+                    stderr_handle = handles.stderr;
+                    let _ = handles.stdout;
+                    let now = Instant::now();
                     let mut guard = tunnel_clone.lock().unwrap();
-                    if guard.session_id == my_session {
-                        guard.active = false;
-                        guard.started_at = None;
-                        guard.launch = None;
-                    }
-                    return;
-                }
-                app_clone
-                    .emit("tunnel-restarting", serde_json::json!({"delay_secs": launch.delay_secs}))
-                    .ok();
-
-                // Fixed delay in 1s slices so Stop interrupts it within a second.
-                let mut stopped = false;
-                for _ in 0..launch.delay_secs {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if !tunnel_session_valid(&tunnel_clone.lock().unwrap(), my_session) {
-                        stopped = true;
-                        break;
-                    }
-                }
-                if stopped {
-                    return;
-                }
-                {
-                    let guard = tunnel_clone.lock().unwrap();
-                    if !tunnel_session_valid(&guard, my_session) {
-                        return;
-                    }
-                }
-
-                match spawn_ssh(&launch) {
-                    Ok(mut c) => {
-                        spawn_log_drain(&mut c, supervisor_logs.clone(), supervisor_secrets.clone(), "ssh");
-                        let mut guard = tunnel_clone.lock().unwrap();
-                        match tunnel_adopt_child(&mut guard, my_session, c) {
-                            Ok(()) => {
-                                spawned_at = Some(Instant::now());
-                                break; // back to polling
-                            }
-                            Err(mut c) => {
-                                drop(guard);
-                                let _ = c.start_kill();
-                                return;
-                            }
+                    match tunnel_adopt_child(&mut guard, my_session, c) {
+                        Ok(()) => {
+                            spawned_at = Some(now);
+                            guard.started_at = Some(now);
+                            guard.next_retry_at = None;
+                            guard.failed = false;
+                            guard.attempts = failures;
+                            drop(guard);
+                            logger.app(
+                                "stderr",
+                                format!("Туннель восстановлен (PID {})", pid.unwrap_or(0)),
+                            );
+                            break; // back to polling
+                        }
+                        Err(mut c) => {
+                            drop(guard);
+                            let _ = c.start_kill();
+                            return;
                         }
                     }
-                    Err(e) => {
-                        eprintln!("Tunnel relaunch failed: {}", e);
-                        failures = tunnel_next_attempt(failures, Duration::ZERO);
+                }
+                Err(e) => {
+                    let msg = format!("Туннель: ошибка запуска ssh: {}", e);
+                    logger.app("stderr", &msg);
+                    failures = tunnel_next_attempt(failures, Duration::ZERO);
+                    let mut guard = tunnel_clone.lock().unwrap();
+                    if tunnel_session_valid(&guard, my_session) {
+                        guard.attempts = failures;
+                        guard.last_error = Some(redact_text(&logger, &msg));
                     }
                 }
             }
         }
-    });
+    }
+}
 
-    Ok(format!("Туннель запущен (PID: {})", pid.unwrap_or(0)))
+#[tauri::command]
+async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_json::Value) -> Result<String, String> {
+    let events = Events::from_app(&app);
+    start_tunnel_with(
+        Arc::clone(&state.tunnel),
+        state.logs.clone(),
+        state.secrets.clone(),
+        config,
+        spawn_ssh,
+        TUNNEL_START_PROBE,
+        events,
+    )
+    .await
+}
+
+async fn start_tunnel_with<F>(
+    tunnel_arc: Arc<Mutex<TunnelState>>,
+    logs: Arc<Mutex<LogBuffer>>,
+    secrets: Arc<RwLock<Vec<String>>>,
+    config: serde_json::Value,
+    spawn_fn: F,
+    probe: Duration,
+    events: Events,
+) -> Result<String, String>
+where
+    F: Fn(&TunnelLaunch) -> std::io::Result<Child> + Send + Sync + 'static,
+{
+    let launch = parse_tunnel_launch(&config)?;
+    let logger = Logger { logs, secrets };
+    let (my_session, handles, pid, spawn_instant) = {
+        let mut tunnel = tunnel_arc.lock().unwrap();
+        // `active` also covers the restart-backoff window, where `child` is None.
+        if tunnel.active || tunnel.child.is_some() {
+            return Err("Туннель уже запущен".to_string());
+        }
+        tunnel.session_id = tunnel.session_id.wrapping_add(1);
+        let my_session = tunnel.session_id;
+        tunnel.active = true;
+        tunnel.starting = true;
+        tunnel.started_at = Some(Instant::now());
+        tunnel.attempts = 0;
+        tunnel.next_retry_at = None;
+        tunnel.last_error = None;
+        tunnel.failed = false;
+
+        let mut child = match spawn_fn(&launch) {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("Не удалось запустить ssh: {}", e);
+                let app_msg = format!("Туннель: ошибка запуска ssh: {}", e);
+                logger.app("stderr", &app_msg);
+                tunnel.active = false;
+                tunnel.starting = false;
+                tunnel.started_at = None;
+                tunnel.launch = None;
+                tunnel.attempts = 0;
+                tunnel.next_retry_at = None;
+                tunnel.failed = false;
+                tunnel.last_error = Some(redact_text(&logger, &app_msg));
+                tunnel.session_id = tunnel.session_id.wrapping_add(1);
+                return Err(msg);
+            }
+        };
+        let handles = spawn_log_drain_handles(&mut child, logger.clone(), "ssh");
+        let pid = child.id();
+        let spawn_instant = Instant::now();
+        tunnel.child = Some(child);
+        tunnel.launch = Some(launch.clone());
+        (my_session, handles, pid, spawn_instant)
+    };
+
+    enum ProbeStep {
+        Exit(std::io::Result<std::process::ExitStatus>),
+        Alive,
+        Wait,
+    }
+    let deadline = Instant::now() + probe;
+    let exit_outcome: Option<std::io::Result<std::process::ExitStatus>>;
+    loop {
+        let step = {
+            let mut guard = tunnel_arc.lock().unwrap();
+            if !tunnel_session_valid(&guard, my_session) {
+                return Ok("Туннель остановлен".to_string());
+            }
+            let exited = match guard.child.as_mut() {
+                Some(c) => match c.try_wait() {
+                    Ok(Some(status)) => Some(Ok(status)),
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                },
+                None => Some(Err(std::io::Error::new(std::io::ErrorKind::Other, "ssh child gone"))),
+            };
+            if let Some(outcome) = exited {
+                ProbeStep::Exit(outcome)
+            } else if Instant::now() >= deadline {
+                guard.starting = false;
+                ProbeStep::Alive
+            } else {
+                ProbeStep::Wait
+            }
+        };
+        match step {
+            ProbeStep::Exit(outcome) => {
+                exit_outcome = Some(outcome);
+                break;
+            }
+            ProbeStep::Alive => {
+                let tunnel_clone = Arc::clone(&tunnel_arc);
+                let launch_clone = launch.clone();
+                let supervisor_logger = logger.clone();
+                tokio::spawn(tunnel_supervisor_with(
+                    tunnel_clone,
+                    my_session,
+                    spawn_fn,
+                    launch_clone,
+                    supervisor_logger,
+                    events,
+                    spawn_instant,
+                    handles.stderr,
+                    handles.last_stderr.clone(),
+                    Duration::from_secs(1),
+                ));
+                let started_msg = format!("Туннель запущен (PID {})", pid.unwrap_or(0));
+                logger.app("stderr", &started_msg);
+                return Ok(started_msg);
+            }
+            ProbeStep::Wait => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+            }
+        }
+    }
+
+    // The ssh child exited inside the probe window.
+    {
+        let mut guard = tunnel_arc.lock().unwrap();
+        if !tunnel_session_valid(&guard, my_session) {
+            return Ok("Туннель остановлен".to_string());
+        }
+        guard.child = None;
+    }
+    if let Some(stderr) = handles.stderr {
+        let _ = tokio::time::timeout(Duration::from_millis(500), stderr).await;
+    }
+    let _ = handles.stdout;
+    let last = handles.last_stderr.lock().unwrap().clone();
+    let detail = match (last.filter(|s| !s.trim().is_empty()), exit_outcome) {
+        (Some(text), _) => text.trim().to_string(),
+        (None, Some(Ok(status))) => match status.code() {
+            Some(code) => format!("код выхода {}", code),
+            None => "ssh завершился без кода выхода".to_string(),
+        },
+        (None, Some(Err(e))) => format!("ошибка ожидания ssh: {}", e),
+        (None, None) => "ssh завершился".to_string(),
+    };
+    let app_msg = format!("Туннель: ssh завершился до подключения: {}", detail);
+    logger.app("stderr", &app_msg);
+    {
+        let mut guard = tunnel_arc.lock().unwrap();
+        if !tunnel_session_valid(&guard, my_session) {
+            return Ok("Туннель остановлен".to_string());
+        }
+        guard.child = None;
+        guard.active = false;
+        guard.starting = false;
+        guard.started_at = None;
+        guard.launch = None;
+        guard.attempts = 0;
+        guard.next_retry_at = None;
+        guard.failed = false;
+        guard.last_error = Some(redact_text(&logger, &app_msg));
+        guard.session_id = guard.session_id.wrapping_add(1);
+    }
+    Err(format!("Не удалось подключиться: {}", detail))
 }
 
 #[tauri::command]
@@ -914,11 +1406,16 @@ async fn stop_tunnel(state: State<'_, AppState>) -> Result<String, String> {
     }
 }
 
-/// `running` = live child, `restarting` = supervisor alive in backoff (Stop must
-/// stay available), `stopped` = neither.
-fn tunnel_status_line(running: bool, active: bool, uptime: u64) -> String {
-    if running {
+/// `starting` = spawn probe window (read-only), `running` = live child,
+/// `failed` = max restart attempts exhausted, `restarting` = supervisor alive
+/// in backoff (Stop must stay available), `stopped` = neither.
+fn tunnel_status_line(running: bool, active: bool, starting: bool, failed: bool, uptime: u64) -> String {
+    if starting {
+        "starting".to_string()
+    } else if running && !failed {
         format!("running:{}s", uptime)
+    } else if failed {
+        "failed".to_string()
     } else if active {
         "restarting".to_string()
     } else {
@@ -931,21 +1428,75 @@ fn tunnel_status_line(running: bool, active: bool, uptime: u64) -> String {
 fn take_tunnel_for_stop(state: &mut TunnelState) -> (Option<Child>, bool) {
     let was_active = state.active || state.child.is_some();
     state.active = false;
+    state.starting = false;
     state.started_at = None;
     state.launch = None;
+    state.attempts = 0;
+    state.next_retry_at = None;
+    state.last_error = None;
+    state.failed = false;
     state.session_id = state.session_id.wrapping_add(1);
     (state.child.take(), was_active)
+}
+
+fn tunnel_status_of(state: &mut TunnelState) -> String {
+    if state.starting {
+        return tunnel_status_line(false, state.active, true, false, 0);
+    }
+    let running = tunnel_running(state);
+    tunnel_status_line(
+        running,
+        state.active,
+        state.starting,
+        state.failed,
+        state.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+    )
 }
 
 #[tauri::command]
 fn get_tunnel_status(state: State<'_, AppState>) -> Result<String, String> {
     let mut tunnel = state.tunnel.lock().unwrap();
-    let running = tunnel_running(&mut tunnel);
-    Ok(tunnel_status_line(
-        running,
-        tunnel.active,
-        tunnel.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
-    ))
+    Ok(tunnel_status_of(&mut tunnel))
+}
+
+fn remaining_secs(at: Instant) -> u64 {
+    let d = at.saturating_duration_since(Instant::now());
+    (d.as_millis() as u64 + 999) / 1000
+}
+
+fn tunnel_state_json(state: &mut TunnelState) -> serde_json::Value {
+    let starting = state.starting;
+    let running = if starting { false } else { tunnel_running(state) };
+    let name = if starting {
+        "starting"
+    } else if running {
+        "running"
+    } else if state.active {
+        "restarting"
+    } else if state.failed {
+        "failed"
+    } else {
+        "stopped"
+    };
+    let pid = state.child.as_ref().and_then(|c| c.id());
+    let uptime_secs = state.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+    let delay_secs = state.launch.as_ref().map(|l| l.delay_secs).unwrap_or(0);
+    let next_retry_in_secs = state.next_retry_at.map(remaining_secs);
+    serde_json::json!({
+        "state": name,
+        "pid": pid,
+        "uptime_secs": uptime_secs,
+        "attempts": state.attempts,
+        "delay_secs": delay_secs,
+        "next_retry_in_secs": next_retry_in_secs,
+        "last_error": state.last_error.clone(),
+    })
+}
+
+#[tauri::command]
+fn get_tunnel_state(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let mut tunnel = state.tunnel.lock().unwrap();
+    Ok(tunnel_state_json(&mut tunnel))
 }
 
 fn load_tray_image(name: &str) -> Result<Image<'static>, String> {
@@ -1777,18 +2328,18 @@ fn get_models_dir(models_dir: Option<String>) -> Result<ModelsDirInfo, String> {
 }
 
 #[tauri::command]
-fn select_model(model_id: String) -> Result<String, String> {
-    let mut config = load_config();
-    config["selected_model"] = serde_json::json!(model_id);
-    save_config(&config)?;
-
+fn select_model(state: State<'_, AppState>, model_id: String) -> Result<String, String> {
+    let logger = state.logger();
+    let events = Events::noop();
+    let mut store = state.settings.lock().unwrap();
+    store.set_selected_model(model_id.clone(), &logger, &events)?;
     Ok(format!("Model selected: {}", model_id))
 }
 
 #[tauri::command]
-fn get_selected_model() -> Result<Option<String>, String> {
-    let config = load_config();
-    Ok(config.get("selected_model").and_then(|v| v.as_str()).map(|s| s.to_string()))
+fn get_selected_model(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let store = state.settings.lock().unwrap();
+    Ok(store.selected_model())
 }
 
 // ==================== Logs commands ====================
@@ -1855,33 +2406,7 @@ where
         ensure_private_dir(config_dir);
     }
     ensure_private_dir(run_dir);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("Неверный путь файла ключа: {}", path.display()))?;
-    let tmp = run_dir.join(format!("{}.tmp.{}", file_name, unix_nanos()));
-    let data = format!("{}\n", key);
-    let write_result = (|| -> Result<(), String> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts
-            .open(&tmp)
-            .map_err(|e| format!("Не удалось создать {}: {}", tmp.display(), e))?;
-        std::io::Write::write_all(&mut f, data.as_bytes())
-            .map_err(|e| format!("Не удалось записать {}: {}", tmp.display(), e))?;
-        f.sync_all()
-            .map_err(|e| format!("Не удалось сбросить {}: {}", tmp.display(), e))?;
-        Ok(())
-    })();
-    if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    let tmp = write_tmp_secret(run_dir, format!("{}\n", key).as_bytes(), |_| Ok(()))?;
     if cfg!(windows) {
         let _ = std::fs::remove_file(path);
     }
@@ -1921,8 +2446,9 @@ fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
+    let mut cmd = std::process::Command::new("kill");
+    hide_console_window(&mut cmd);
+    cmd.args(["-0", &pid.to_string()])
         .status()
         .map(|s| s.success())
         .unwrap_or(true)
@@ -1933,8 +2459,9 @@ fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {}", pid), "/NH"])
+    let mut cmd = std::process::Command::new("tasklist");
+    hide_console_window(&mut cmd);
+    cmd.args(["/FI", &format!("PID eq {}", pid), "/NH"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
         .unwrap_or(true)
@@ -2005,6 +2532,227 @@ fn config_path() -> Result<std::path::PathBuf, String> {
         .map(|d| d.join("basalt-manager").join("config.json"))
 }
 
+fn secret_path_for_config(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("secrets")
+        .join("api_key")
+}
+
+/// File-level ops for secret replacement/clear; tests inject failures here.
+struct SecretOps<'a> {
+    rename: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    remove: &'a dyn Fn(&Path) -> std::io::Result<()>,
+    set_perms: &'a dyn Fn(&Path) -> std::io::Result<()>,
+    write_config: &'a dyn Fn(&Path, &serde_json::Value) -> Result<(), String>,
+}
+
+/// Write a secret tmp file (same dir) with sync + injected perms before rename.
+fn write_tmp_secret<F>(dir: &Path, data: &[u8], perms_fn: F) -> Result<PathBuf, String>
+where
+    F: Fn(&Path) -> std::io::Result<()>,
+{
+    ensure_private_dir(dir);
+    let tmp = dir.join(format!("api_key.tmp.{}", unix_nanos()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("Не удалось создать {}: {}", tmp.display(), e))?;
+    let write_result = (|| -> Result<(), String> {
+        std::io::Write::write_all(&mut f, data)
+            .map_err(|e| format!("Не удалось записать {}: {}", tmp.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("Не удалось сбросить {}: {}", tmp.display(), e))?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = perms_fn(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Не удалось выставить права {}: {}", tmp.display(), e));
+    }
+    Ok(tmp)
+}
+
+fn secret_old_entries(secret_path: &Path) -> Vec<PathBuf> {
+    let Some(dir) = secret_path.parent() else { return vec![] };
+    let Some(name) = secret_path.file_name().and_then(|n| n.to_str()) else { return vec![] };
+    let prefix = format!("{}.old.", name);
+    let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+    let mut out = vec![];
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        let Some(suffix) = fname.strip_prefix(&prefix) else { continue };
+        if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        out.push(entry.path());
+    }
+    out
+}
+
+fn read_secret_file(path: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let trimmed = content.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn old_suffix_num(path: &Path) -> u128 {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.rsplit_once(".old."))
+        .and_then(|(_, s)| s.parse::<u128>().ok())
+        .unwrap_or(0)
+}
+
+/// Startup secret recovery: restore a valid `.old` only when active is
+/// missing/empty; remove stale `.old` only when active is nonempty.
+fn recover_secret_files(secret_path: &Path, logger: &Logger) -> Option<String> {
+    let mut active = read_secret_file(secret_path);
+    let mut olds = secret_old_entries(secret_path);
+    olds.sort_by(|a, b| old_suffix_num(a).cmp(&old_suffix_num(b)).then_with(|| a.as_os_str().cmp(b.as_os_str())));
+    if active.is_none() {
+        let valid: Vec<PathBuf> = olds.iter().filter(|p| read_secret_file(p).is_some()).cloned().collect();
+        if let Some(newest) = valid.last().cloned() {
+            if secret_path.exists() {
+                let _ = std::fs::remove_file(secret_path);
+            }
+            match std::fs::rename(&newest, secret_path) {
+                Ok(()) => {
+                    active = read_secret_file(secret_path).or_else(|| read_secret_file(&newest));
+                    if active.is_some() {
+                        olds.retain(|p| p != &newest);
+                    } else {
+                        logger.app("stderr", format!("Файл старого ключа не восстановлен: {}", newest.display()));
+                        return None;
+                    }
+                }
+                Err(e) => {
+                    logger.app("stderr", format!("Не удалось восстановить {}: {}", secret_path.display(), e));
+                    return None;
+                }
+            }
+        } else {
+            for old in &olds {
+                logger.app("stderr", format!("Файл старого ключа оставлен: {}", old.display()));
+            }
+            return None;
+        }
+    }
+    if active.is_some() {
+        for old in olds {
+            if let Err(e) = std::fs::remove_file(&old) {
+                logger.app("stderr", format!("Не удалось удалить старый файл ключа {}: {}", old.display(), e));
+            }
+        }
+    }
+    active
+}
+
+fn replace_secret_file_with(
+    ops: &SecretOps,
+    secret_path: &Path,
+    key: &str,
+    config_path: &Path,
+    config: &serde_json::Value,
+    logger: &Logger,
+) -> Result<(), String> {
+    let dir = secret_path
+        .parent()
+        .ok_or_else(|| format!("Неверный путь файла ключа: {}", secret_path.display()))?;
+    let filename = secret_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Неверный путь файла ключа: {}", secret_path.display()))?;
+    ensure_private_dir(dir);
+    if let Some(parent) = dir.parent() {
+        ensure_private_dir(parent);
+    }
+    let tmp = write_tmp_secret(dir, format!("{}\n", key).as_bytes(), |p| (ops.set_perms)(p))?;
+    let old_path = dir.join(format!("{}.old.{}", filename, unix_nanos()));
+    let had_active = secret_path.exists();
+    let mut rotated = false;
+    if had_active {
+        if let Err(e) = (ops.rename)(secret_path, &old_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Не удалось заменить файл ключа {}: {}", secret_path.display(), e));
+        }
+        rotated = true;
+    }
+    if let Err(e) = (ops.rename)(&tmp, secret_path) {
+        if rotated {
+            let _ = (ops.rename)(&old_path, secret_path);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Не удалось записать файл ключа {}: {}", secret_path.display(), e));
+    }
+    if let Err(e) = (ops.write_config)(config_path, config) {
+        let _ = (ops.remove)(secret_path);
+        if rotated {
+            let _ = (ops.rename)(&old_path, secret_path);
+        }
+        return Err(e);
+    }
+    if rotated {
+        if let Err(e) = (ops.remove)(&old_path) {
+            logger.app(
+                "stderr",
+                format!("Не удалось удалить старый файл ключа {}: {}", old_path.display(), e),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Clear: write config without key, delete stale `.old`, then active.
+fn clear_secret_file_with(
+    ops: &SecretOps,
+    secret_path: &Path,
+    config_path: &Path,
+    config: &serde_json::Value,
+) -> Result<(), String> {
+    (ops.write_config)(config_path, config)?;
+    for old in secret_old_entries(secret_path) {
+        if let Err(e) = (ops.remove)(&old) {
+            return Err(format!("Не удалось удалить старый файл ключа {}: {}", old.display(), e));
+        }
+    }
+    if secret_path.exists() {
+        if let Err(e) = (ops.remove)(secret_path) {
+            return Err(format!("Не удалось удалить файл ключа {}: {}", secret_path.display(), e));
+        }
+    }
+    Ok(())
+}
+
+fn set_secret_perms(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 fn resolve_basalt_launch(config: &serde_json::Value) -> (String, Option<String>) {
     let exe = config.get("basalt_path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("basalt-server").to_string();
     let dir = config.get("basalt_config_dir").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
@@ -2062,6 +2810,142 @@ fn build_basalt_args(config: &serde_json::Value) -> Vec<String> {
         .and_then(|v| v.as_str())
         .map(|s| parse_extra_args(s).args)
         .unwrap_or_default()
+}
+
+struct SpannedArg {
+    value: String,
+    start: usize,
+    end: usize,
+}
+
+/// Same tokenizer as `parse_extra_args`, keeping byte spans in the source.
+fn parse_extra_spans(s: &str) -> Result<Vec<SpannedArg>, String> {
+    let mut args = vec![];
+    let mut cur = String::new();
+    let mut start: Option<usize> = None;
+    let mut end = 0usize;
+    let mut in_quotes = false;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '"' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                in_quotes = !in_quotes;
+                end = idx + ch.len_utf8();
+            }
+            c if c.is_ascii_whitespace() && !in_quotes => {
+                if let Some(st) = start.take() {
+                    args.push(SpannedArg { value: std::mem::take(&mut cur), start: st, end });
+                }
+            }
+            c => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                cur.push(c);
+                end = idx + c.len_utf8();
+            }
+        }
+    }
+    if in_quotes {
+        return Err("Некорректные extra args: незакрытая кавычка".to_string());
+    }
+    if let Some(st) = start.take() {
+        args.push(SpannedArg { value: cur, start: st, end });
+    }
+    Ok(args)
+}
+
+/// Remove manual `--api-key` tokens from extra args, deleting only their byte
+/// spans (plus adjacent separators) so all other text stays byte-for-byte.
+fn strip_manual_api_key(src: &str) -> Result<(String, Option<String>), String> {
+    let args = parse_extra_spans(src)?;
+    let mut removed = vec![false; args.len()];
+    let mut value: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = &args[i];
+        let mut mark: Option<(usize, usize, String)> = None;
+        if tok.value == "--api-key" {
+            if i + 1 >= args.len() {
+                return Err("Некорректные extra args: у --api-key нет значения".to_string());
+            }
+            let next = &args[i + 1];
+            if is_known_flag(&next.value) {
+                return Err("Некорректные extra args: у --api-key нет значения".to_string());
+            }
+            let raw = &src[next.start..next.end];
+            if next.value.is_empty()
+                || raw.contains('"')
+                || raw.chars().any(|c| c.is_ascii_whitespace())
+            {
+                return Err(
+                    "Некорректные extra args: значение --api-key должно быть без кавычек и пробелов"
+                        .to_string(),
+                );
+            }
+            mark = Some((i, i + 1, next.value.clone()));
+            i += 2;
+        } else if let Some(rest) = tok.value.strip_prefix("--api-key=") {
+            if rest.is_empty() {
+                return Err("Некорректные extra args: у --api-key= нет значения".to_string());
+            }
+            let raw = &src[tok.start..tok.end];
+            let raw_val = raw.strip_prefix("--api-key=").unwrap_or("");
+            if raw_val.is_empty()
+                || raw_val.contains('"')
+                || raw_val.chars().any(|c| c.is_ascii_whitespace())
+            {
+                return Err(
+                    "Некорректные extra args: значение --api-key должно быть без кавычек и пробелов"
+                        .to_string(),
+                );
+            }
+            mark = Some((i, i, rest.to_string()));
+            i += 1;
+        } else {
+            i += 1;
+        }
+        if let Some((a, b, val)) = mark {
+            if let Some(prev) = &value {
+                if prev != &val {
+                    return Err("Некорректные extra args: несколько разных значений --api-key".to_string());
+                }
+            } else {
+                value = Some(val);
+            }
+            for flag in &mut removed[a..=b] {
+                *flag = true;
+            }
+        }
+    }
+    let Some(val) = value else {
+        return Ok((src.to_string(), None));
+    };
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        if removed[idx] {
+            let run_start = args[idx].start;
+            let mut last = idx;
+            while last + 1 < args.len() && removed[last + 1] {
+                last += 1;
+            }
+            out.push_str(&src[cursor..run_start]);
+            cursor = if last + 1 < args.len() {
+                args[last + 1].start
+            } else {
+                src.len()
+            };
+            idx = last + 1;
+        } else {
+            idx += 1;
+        }
+    }
+    out.push_str(&src[cursor..]);
+    Ok((out.trim_end().to_string(), Some(val)))
 }
 
 struct LaunchConfig {
@@ -2190,7 +3074,7 @@ fn display_args(args: &[String]) -> Vec<String> {
 
 /// Keys from settings for log redaction: nonempty basalt_api_key plus any
 /// manual `--api-key` value in extra args (both if both are present).
-fn secrets_from_config(config: &serde_json::Value) -> Vec<String> {
+fn secrets_from_effective(config: &serde_json::Value) -> Vec<String> {
     let mut out = vec![];
     if let Some(field) = config
         .get("basalt_api_key")
@@ -2207,8 +3091,8 @@ fn secrets_from_config(config: &serde_json::Value) -> Vec<String> {
     out
 }
 
-fn set_secrets_from_config(secrets: &RwLock<Vec<String>>, config: &serde_json::Value) {
-    *secrets.write().unwrap() = secrets_from_config(config);
+fn set_secrets_from_effective(secrets: &RwLock<Vec<String>>, config: &serde_json::Value) {
+    *secrets.write().unwrap() = secrets_from_effective(config);
 }
 
 /// The one source of truth for preview AND spawn.
@@ -2372,8 +3256,13 @@ fn render_display(lc: &LaunchConfig) -> String {
 }
 
 #[tauri::command]
-fn preview_basalt_launch(config: serde_json::Value) -> Result<LaunchPreview, String> {
-    let lc = launch_config(&config);
+fn preview_basalt_launch(state: State<'_, AppState>, config: serde_json::Value) -> Result<LaunchPreview, String> {
+    let effective = state.settings.lock().unwrap().effective_config(&config);
+    preview_basalt_effective(&effective)
+}
+
+fn preview_basalt_effective(config: &serde_json::Value) -> Result<LaunchPreview, String> {
+    let lc = launch_config(config);
     reject_launch_model_args(&lc)?;
     let (masked_args, redacted) = mask_api_key_args(&lc.args);
     let display = render_display(&lc);
@@ -2389,16 +3278,30 @@ fn preview_basalt_launch(config: serde_json::Value) -> Result<LaunchPreview, Str
     })
 }
 
-fn load_config() -> serde_json::Value {
-    let Some(path) = config_path().ok() else { return serde_json::json!({}) };
-    let Ok(content) = std::fs::read_to_string(&path) else { return serde_json::json!({}) };
-    match serde_json::from_str(&content) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("load_config: parse error in {}: {}", path.display(), e);
-            serde_json::json!({})
-        }
+fn config_file_corrupted(path: &Path) -> Option<String> {
+    if !path.exists() {
+        return None;
     }
+    let existing = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<serde_json::Value>(&existing).err().map(|e| e.to_string())
+}
+
+/// Back up an unparseable config.json and emit config-corrupted before writing.
+fn write_config_checked(path: &Path, config: &serde_json::Value, logger: &Logger, events: &Events) -> Result<(), String> {
+    if let Some(e) = config_file_corrupted(path) {
+        let bak = path.with_extension("json.bak");
+        let _ = std::fs::copy(path, &bak);
+        logger.app("stderr", format!("save_settings: corrupted config {}: {}", path.display(), e));
+        events.emit(
+            "config-corrupted",
+            serde_json::json!(format!(
+                "Конфиг повреждён: {}. Резервная копия: {}",
+                path.display(),
+                bak.display()
+            )),
+        );
+    }
+    save_config_in(path, config)
 }
 
 fn save_config_in(path: &Path, config: &serde_json::Value) -> Result<(), String> {
@@ -2406,16 +3309,6 @@ fn save_config_in(path: &Path, config: &serde_json::Value) -> Result<(), String>
         .parent()
         .ok_or_else(|| format!("Неверный путь конфига: {}", path.display()))?;
     ensure_private_dir(parent);
-    // If existing file is unparseable, back it up before overwriting.
-    if path.exists() {
-        if let Ok(existing) = std::fs::read_to_string(path) {
-            if serde_json::from_str::<serde_json::Value>(&existing).is_err() {
-                let bak = path.with_extension("json.bak");
-                let _ = std::fs::copy(path, &bak);
-                eprintln!("save_config: backed up corrupted {} to {}", path.display(), bak.display());
-            }
-        }
-    }
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -2464,11 +3357,6 @@ fn commit_config_replacement(tmp: &Path, path: &Path, windows: bool) -> Result<(
             format!("Не удалось записать {}: {}", path.display(), e)
         })
     }
-}
-
-fn save_config(config: &serde_json::Value) -> Result<(), String> {
-    let path = config_path()?;
-    save_config_in(&path, config)
 }
 
 // ==================== Basalt config file (basalt_config.json) ====================
@@ -2749,6 +3637,7 @@ fn write_basalt_config(
     write_basalt_config_core(&state.config_backups, path, value, stamp)
 }
 
+#[allow(dead_code)]
 fn merge_settings(config: &mut serde_json::Value, settings: serde_json::Value) {    if let serde_json::Value::Object(map) = settings {
         for (k, v) in map {
             config[k] = v;
@@ -2758,68 +3647,433 @@ fn merge_settings(config: &mut serde_json::Value, settings: serde_json::Value) {
 
 fn validate_keepalive(config: &serde_json::Value) -> Result<(), String> {
     let tunnel = config.get("tunnel");
-    if let Some(keepalive) = tunnel.and_then(|t| t.get("keepalive_secs")) {
-        let Some(secs) = keepalive.as_u64() else {
-            return Err("Некорректное значение keepalive_secs: ожидалось целое число от 0 до 3600".to_string());
-        };
-        if secs > 3600 {
-            return Err(format!("Некорректное значение keepalive_secs: {} (должно быть от 0 до 3600)", secs));
-        }
-    }
-    parse_tunnel_range(tunnel, "restart_delay_secs", 10, 1, 3600)?;
-    parse_tunnel_range(tunnel, "restart_max_attempts", 0, 0, 1000)?;
+    parse_u64_field(tunnel, "ssh_port", 22, 1, 65535, "порт SSH")?;
+    parse_u64_field(tunnel, "keepalive_secs", 30, 0, 3600, "сек")?;
+    parse_u64_field(tunnel, "restart_delay_secs", 10, 1, 3600, "сек")?;
+    parse_u64_field(tunnel, "restart_max_attempts", 0, 0, 1000, "попыток")?;
     Ok(())
 }
 
-#[tauri::command]
-fn get_settings() -> Result<serde_json::Value, String> {
-    Ok(load_config())
+fn validate_tunnel_fields(config: &serde_json::Value) -> Result<(), String> {
+    if let Some(spec) = config
+        .get("tunnel")
+        .and_then(|t| t.get("remote_spec"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        validate_remote_spec(spec)?;
+    }
+    validate_keepalive(config)
 }
 
-#[tauri::command]
-fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: serde_json::Value) -> Result<(), String> {
-    // Check for corrupted source before loading.
-    // Decision: do not fail save on corrupted source. Back up to .bak, eprintln, emit
-    // "config-corrupted", and continue with {} as base + merge. This preserves
-    // the corrupted file for recovery while letting the user save fresh settings.
-    let mut config = serde_json::json!({});
-    if let Ok(path) = config_path() {
-        if path.exists() {
-            match std::fs::read_to_string(&path) {
-                Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
-                    Ok(v) => config = v,
-                    Err(e) => {
-                        eprintln!("save_settings: corrupted config {}: {}", path.display(), e);
-                        let bak = path.with_extension("json.bak");
-                        let _ = std::fs::copy(&path, &bak);
-                        app.emit("config-corrupted", format!("Конфиг повреждён: {}. Резервная копия: {}", path.display(), bak.display())).ok();
-                        config = serde_json::json!({});
-                    }
-                },
-                Err(_) => {}
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct SaveResult {
+    pub has_api_key: bool,
+    pub basalt_extra_args: String,
+}
+
+fn migrate_candidate(
+    candidate: &serde_json::Value,
+    new_key: Option<&str>,
+    existing_key: Option<&str>,
+    secret_path: &Path,
+    config_path: &Path,
+    logger: &Logger,
+    events: &Events,
+) -> Result<(serde_json::Value, Option<String>), String> {
+    let field_key = match candidate.get("basalt_api_key") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(s.clone())
+            }
+        }
+        Some(_) => return Err("Некорректное значение basalt_api_key: ожидалась строка".to_string()),
+    };
+    let mut stripped_args: Option<String> = None;
+    let mut manual_key: Option<String> = None;
+    if let Some(serde_json::Value::String(args)) = candidate.get("basalt_extra_args") {
+        let (stripped, manual) = strip_manual_api_key(args)?;
+        stripped_args = Some(stripped);
+        manual_key = manual;
+    }
+    let chosen = if let Some(new_key) = new_key {
+        if let Some(m) = &manual_key {
+            if m != new_key {
+                return Err("Конфликт API-ключа: в --api-key и новом ключе разные значения".to_string());
+            }
+        }
+        Some(new_key.to_string())
+    } else {
+        if let (Some(f), Some(m)) = (&field_key, &manual_key) {
+            if f != m {
+                return Err("Конфликт API-ключа: в настройках и в --api-key разные значения".to_string());
+            }
+        }
+        let chosen = field_key.or(manual_key);
+        if let (Some(c), Some(e)) = (&chosen, existing_key) {
+            if c != e {
+                return Err("Конфликт API-ключа: в настройках и в файле секрета разные значения".to_string());
+            }
+        }
+        chosen
+    };
+    let mut cleaned = candidate.clone();
+    if let Some(obj) = cleaned.as_object_mut() {
+        obj.remove("basalt_api_key");
+        obj.remove("basalt_api_key_clear");
+        if let Some(args) = stripped_args {
+            obj.insert("basalt_extra_args".to_string(), serde_json::Value::String(args));
+        }
+    }
+    let final_key = chosen.clone().or_else(|| existing_key.map(str::to_string));
+    match &chosen {
+        Some(key) => {
+            let same_existing = existing_key == Some(key.as_str())
+                && read_secret_file(secret_path).as_deref() == Some(key.as_str());
+            if same_existing {
+                write_config_checked(config_path, &cleaned, logger, events)?;
+            } else {
+                let write_cfg = |p: &Path, v: &serde_json::Value| write_config_checked(p, v, logger, events);
+                let ops = SecretOps {
+                    rename: &|from, to| std::fs::rename(from, to),
+                    remove: &|p| std::fs::remove_file(p),
+                    set_perms: &set_secret_perms,
+                    write_config: &write_cfg,
+                };
+                replace_secret_file_with(&ops, secret_path, key, config_path, &cleaned, logger)?;
+            }
+        }
+        None => {
+            write_config_checked(config_path, &cleaned, logger, events)?;
+        }
+    }
+    Ok((cleaned, final_key))
+}
+
+fn merge_clean_settings(base: &serde_json::Value, incoming: &serde_json::Value) -> serde_json::Value {
+    let mut out = base.clone();
+    if let Some(inc) = incoming.as_object() {
+        if let Some(obj) = out.as_object_mut() {
+            for (k, v) in inc {
+                if k == "basalt_api_key" || k == "basalt_api_key_clear" {
+                    continue;
+                }
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    out
+}
+
+struct SettingsStore {
+    config_path: PathBuf,
+    secret_path: PathBuf,
+    config: serde_json::Value,
+    api_key: Option<String>,
+    has_api_key: bool,
+    migration_error: Option<String>,
+    corrupted_backup: Option<PathBuf>,
+}
+
+impl SettingsStore {
+    fn load(config_path: &Path, secret_path: &Path, logger: &Logger) -> Self {
+        let recovered_key = recover_secret_files(secret_path, logger);
+        let mut corrupted_backup = None;
+        let config = match std::fs::read_to_string(config_path) {
+            Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
+                Ok(v) => v,
+                Err(e) => {
+                    let bak = config_path.with_extension("json.bak");
+                    let _ = std::fs::copy(config_path, &bak);
+                    corrupted_backup = Some(bak);
+                    logger.app(
+                        "stderr",
+                        format!("load_config: parse error in {}: {}", config_path.display(), e),
+                    );
+                    serde_json::json!({})
+                }
+            },
+            Err(_) => serde_json::json!({}),
+        };
+        let mut store = SettingsStore {
+            config_path: config_path.to_path_buf(),
+            secret_path: secret_path.to_path_buf(),
+            config,
+            api_key: recovered_key.clone(),
+            has_api_key: recovered_key.is_some(),
+            migration_error: None,
+            corrupted_backup,
+        };
+        store.set_initial_secrets(logger);
+        let has_field = store.config.get("basalt_api_key").is_some();
+        let has_manual_hint = store
+            .config
+            .get("basalt_extra_args")
+            .and_then(|v| v.as_str())
+            .map(|s| s.contains("--api-key"))
+            .unwrap_or(false);
+        if has_field || has_manual_hint {
+            let events = Events::noop();
+            let _ = store.attempt_migration(logger, &events);
+        }
+        store
+    }
+
+    fn config(&self) -> &serde_json::Value {
+        &self.config
+    }
+
+    #[allow(dead_code)]
+    fn has_api_key(&self) -> bool {
+        self.has_api_key
+    }
+
+    #[allow(dead_code)]
+    fn migration_error(&self) -> Option<String> {
+        self.migration_error.clone()
+    }
+
+    fn selected_model(&self) -> Option<String> {
+        self.config
+            .get("selected_model")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    }
+
+    fn set_initial_secrets(&self, logger: &Logger) {
+        let mut sec = secrets_from_effective(&self.config);
+        if let Some(key) = &self.api_key {
+            if !sec.contains(key) {
+                sec.insert(0, key.clone());
+            }
+        }
+        logger.set_secrets(sec);
+    }
+
+    fn refresh_secrets(&self, logger: &Logger) {
+        let effective = self.effective_config(&serde_json::json!({}));
+        logger.set_secrets(secrets_from_effective(&effective));
+    }
+
+    fn attempt_migration(&mut self, logger: &Logger, events: &Events) -> Result<(), String> {
+        let existing = self.api_key.clone();
+        match migrate_candidate(
+            &self.config,
+            None,
+            existing.as_deref(),
+            &self.secret_path,
+            &self.config_path,
+            logger,
+            events,
+        ) {
+            Ok((cleaned, key)) => {
+                self.config = cleaned;
+                self.api_key = key;
+                self.has_api_key = self.api_key.is_some();
+                self.migration_error = None;
+                self.refresh_secrets(logger);
+                Ok(())
+            }
+            Err(e) => {
+                self.migration_error = Some(e.clone());
+                self.set_initial_secrets(logger);
+                Err(e)
             }
         }
     }
 
-    // Merge, not replace: keep selected_model etc. Empty strings are written
-    // as-is (loaded=true on frontend means user explicitly cleared a field;
-    // resolution to default happens at read time, not here).
-    merge_settings(&mut config, settings);
+    fn persist_config(&mut self, logger: &Logger, events: &Events) -> Result<(), String> {
+        write_config_checked(&self.config_path, &self.config, logger, events)
+    }
 
-    // Validate tunnel fields at save time, not at start time.
-    if let Some(t) = config.get("tunnel").and_then(|t| t.as_object()) {
-        if let Some(spec) = t.get("remote_spec").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-            validate_remote_spec(spec)?;
+    fn set_selected_model(&mut self, model_id: String, logger: &Logger, events: &Events) -> Result<(), String> {
+        if self.migration_error.is_some() {
+            return Err("Исправьте ошибки настроек перед изменением модели".to_string());
         }
-        if let Some(port) = t.get("ssh_port").and_then(|v| v.as_u64()) {
-            validate_port(port)?;
+        let previous = self.config.clone();
+        if let Some(obj) = self.config.as_object_mut() {
+            obj.insert("selected_model".to_string(), serde_json::Value::String(model_id));
+        }
+        if let Err(e) = self.persist_config(logger, events) {
+            self.config = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn effective_config(&self, incoming: &serde_json::Value) -> serde_json::Value {
+        let mut out = merge_clean_settings(&self.config, incoming);
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("basalt_api_key");
+            obj.remove("basalt_api_key_clear");
+        } else {
+            out = serde_json::json!({});
+        }
+        let incoming_key = incoming
+            .get("basalt_api_key")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let key = incoming_key.or_else(|| self.api_key.clone());
+        if let Some(key) = key {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("basalt_api_key".to_string(), serde_json::Value::String(key));
+            }
+        }
+        out
+    }
+
+    fn save_result(&self) -> SaveResult {
+        SaveResult {
+            has_api_key: self.has_api_key,
+            basalt_extra_args: self
+                .config
+                .get("basalt_extra_args")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
         }
     }
-    validate_keepalive(&config)?;
 
-    save_config(&config)?;
-    set_secrets_from_config(&state.secrets, &config);
-    Ok(())
+    fn save_form(&mut self, payload: &serde_json::Value, logger: &Logger, events: &Events) -> Result<SaveResult, String> {
+        let new_key = match payload.get("basalt_api_key") {
+            None => None,
+            Some(serde_json::Value::String(s)) => {
+                if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(s.clone())
+                }
+            }
+            Some(_) => return Err("Некорректное значение basalt_api_key: ожидалась строка".to_string()),
+        };
+        let clear = match payload.get("basalt_api_key_clear") {
+            None => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err("Некорректное значение basalt_api_key_clear: ожидалось true или false".to_string())
+            }
+        };
+        if clear && new_key.is_some() {
+            return Err("Нельзя одновременно сохранить новый API-ключ и очистить ключ".to_string());
+        }
+
+        let base = if config_file_corrupted(&self.config_path).is_some() {
+            let _ = std::fs::copy(&self.config_path, self.config_path.with_extension("json.bak"));
+            serde_json::json!({})
+        } else {
+            self.config.clone()
+        };
+        let mut candidate = merge_clean_settings(&base, payload);
+        validate_tunnel_fields(&candidate)?;
+
+        if clear {
+            let (stripped_args, manual_key) = match candidate.get("basalt_extra_args") {
+                Some(serde_json::Value::String(args)) => {
+                    let (stripped, manual) = strip_manual_api_key(args)?;
+                    (Some(stripped), manual)
+                }
+                _ => (None, None),
+            };
+            if manual_key.is_some() {
+                return Err("Нельзя очистить API-ключ, пока в extra args указан --api-key".to_string());
+            }
+            if let Some(args) = stripped_args {
+                if let Some(obj) = candidate.as_object_mut() {
+                    obj.insert("basalt_extra_args".to_string(), serde_json::Value::String(args));
+                }
+            }
+            let field_key = match candidate.get("basalt_api_key") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => {
+                    if s.trim().is_empty() {
+                        None
+                    } else {
+                        Some(s.clone())
+                    }
+                }
+                Some(_) => return Err("Некорректное значение basalt_api_key: ожидалась строка".to_string()),
+            };
+            if let (Some(f), Some(e)) = (&field_key, &self.api_key) {
+                if f != e {
+                    return Err("Конфликт API-ключа: в настройках и в файле секрета разные значения".to_string());
+                }
+            }
+            if let Some(obj) = candidate.as_object_mut() {
+                obj.remove("basalt_api_key");
+                obj.remove("basalt_api_key_clear");
+            }
+            let write_cfg = |p: &Path, v: &serde_json::Value| write_config_checked(p, v, logger, events);
+            let ops = SecretOps {
+                rename: &|from, to| std::fs::rename(from, to),
+                remove: &|p| std::fs::remove_file(p),
+                set_perms: &set_secret_perms,
+                write_config: &write_cfg,
+            };
+            clear_secret_file_with(&ops, &self.secret_path, &self.config_path, &candidate)?;
+            self.config = candidate;
+            self.api_key = None;
+            self.has_api_key = false;
+            self.migration_error = None;
+            self.refresh_secrets(logger);
+            return Ok(self.save_result());
+        }
+
+        let (cleaned, final_key) = migrate_candidate(
+            &candidate,
+            new_key.as_deref(),
+            self.api_key.as_deref(),
+            &self.secret_path,
+            &self.config_path,
+            logger,
+            events,
+        )?;
+        self.config = cleaned;
+        self.api_key = final_key;
+        self.has_api_key = self.api_key.is_some();
+        self.migration_error = None;
+        self.refresh_secrets(logger);
+        Ok(self.save_result())
+    }
+
+    fn settings_view(&self) -> serde_json::Value {
+        let mut out = self.config.clone();
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("basalt_api_key");
+            obj.remove("basalt_api_key_clear");
+            obj.insert("has_api_key".to_string(), serde_json::Value::Bool(self.has_api_key));
+            obj.insert(
+                "migration_error".to_string(),
+                match &self.migration_error {
+                    Some(msg) => serde_json::Value::String(msg.clone()),
+                    None => serde_json::Value::Null,
+                },
+            );
+        }
+        out
+    }
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let logger = state.logger();
+    let events = Events::noop();
+    let mut store = state.settings.lock().unwrap();
+    if store.migration_error.is_some() {
+        let _ = store.attempt_migration(&logger, &events);
+    }
+    Ok(store.settings_view())
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: serde_json::Value) -> Result<SaveResult, String> {
+    let logger = state.logger();
+    let events = Events::from_app(&app);
+    let mut store = state.settings.lock().unwrap();
+    store.save_form(&settings, &logger, &events)
 }
 
 /// remote_spec format (ssh -R): [bind:]remote_port:host:hostport
@@ -3097,9 +4351,12 @@ mod tests {
         assert_eq!(basalt_status_line(true, false, 0), "offline:0s");
         assert_eq!(basalt_status_line(false, false, 0), "stopped");
         // Tunnel vocabulary: running / restarting (backoff) / stopped.
-        assert_eq!(tunnel_status_line(true, true, 3), "running:3s");
-        assert_eq!(tunnel_status_line(false, true, 0), "restarting");
-        assert_eq!(tunnel_status_line(false, false, 0), "stopped");
+        assert_eq!(tunnel_status_line(true, true, false, false, 3), "running:3s");
+        assert_eq!(tunnel_status_line(true, true, false, true, 3), "failed");
+        assert_eq!(tunnel_status_line(false, true, false, true, 0), "failed");
+        assert_eq!(tunnel_status_line(false, true, false, false, 0), "restarting");
+        assert_eq!(tunnel_status_line(false, false, false, false, 0), "stopped");
+        assert_eq!(tunnel_status_line(false, true, true, false, 0), "starting");
         // The saved launch URL wins over a stale disk config.
         let disk = serde_json::json!({"basalt_url": "http://127.0.0.1:9000/health"});
         assert_eq!(status_url(Some("http://127.0.0.1:8080/health"), &disk), "http://127.0.0.1:8080/health");
@@ -3343,7 +4600,7 @@ Host other
             "basalt_extra_args": "--api-key \"sk-a b\""
         });
         let lc = launch_config(&cfg);
-        let pv = preview_basalt_launch(cfg).unwrap();
+        let pv = preview_basalt_effective(&cfg).unwrap();
         assert_eq!(pv.exe, lc.exe);
         assert_eq!(pv.dir, lc.dir);
         assert_eq!(pv.args, vec!["--api-key", "[REDACTED]"]);
@@ -3380,7 +4637,7 @@ Host other
             ignored_manual_flags: vec![],
         };
         assert_eq!(render_display(&lc2), "\"C:\\x\\b.exe\"");
-        assert_eq!(preview_basalt_launch(serde_json::json!({"basalt_extra_args": "--x \"a"})).unwrap().used_fallback, true);
+        assert_eq!(preview_basalt_effective(&serde_json::json!({"basalt_extra_args": "--x \"a"})).unwrap().used_fallback, true);
     }
 
     // ==================== models dir + scan ====================
@@ -3909,7 +5166,7 @@ Host other
         assert_eq!(ok.delay_secs, 1);
         assert_eq!(ok.max_attempts, 1000);
         let err0 = parse_tunnel_launch(&base(serde_json::json!({"d": 0}))).unwrap_err();
-        assert!(err0.contains("минимум 1 с"), "{}", err0);
+        assert!(err0.contains("restart_delay_secs") && err0.contains("от 1 до 3600"), "{}", err0);
         for (d, m) in [
             (serde_json::json!(4000), serde_json::json!(0)),
             (serde_json::json!(10), serde_json::json!(1001)),
@@ -3969,7 +5226,7 @@ Host other
         };
         let running = tunnel_running(&mut state);
         assert!(!running);
-        assert_eq!(tunnel_status_line(running, state.active, 0), "restarting");
+        assert_eq!(tunnel_status_line(running, state.active, false, false, 0), "restarting");
 
         // Stop during backoff must be accepted and clear `active`; the supervisor
         // returns on `!active` (poll loop and 1s backoff slices), so it ends here.
@@ -3977,7 +5234,7 @@ Host other
         assert!(child.is_none());
         assert!(was_active);
         assert!(!state.active);
-        assert_eq!(tunnel_status_line(false, state.active, 0), "stopped");
+        assert_eq!(tunnel_status_line(false, state.active, false, false, 0), "stopped");
     }
 
     #[cfg(unix)]
@@ -4103,7 +5360,7 @@ Host other
         let lc = launch_config(&cfg);
         assert_eq!(lc.effective_config, None);
         assert_eq!(lc.args, vec!["serve", "--port", "8080"]);
-        assert_eq!(preview_basalt_launch(cfg).unwrap().args, vec!["serve", "--port", "8080"]);
+        assert_eq!(preview_basalt_effective(&cfg).unwrap().args, vec!["serve", "--port", "8080"]);
     }
 
     #[test]
@@ -4197,8 +5454,8 @@ Host other
         assert!(!lc.needs_api_key_file);
         assert_eq!(lc.api_key.as_deref(), Some("sk-secret123"));
         assert_eq!(lc.args, vec!["--api-key", "sk-secret123", "--port", "1"]);
-        assert_eq!(secrets_from_config(&cfg), vec!["sk-secret123".to_string()]);
-        let pv = preview_basalt_launch(cfg).unwrap();
+        assert_eq!(secrets_from_effective(&cfg), vec!["sk-secret123".to_string()]);
+        let pv = preview_basalt_effective(&cfg).unwrap();
         assert_eq!(pv.args, vec!["--api-key", "[REDACTED]", "--port", "1"]);
         assert!(pv.redacted);
     }
@@ -4206,7 +5463,7 @@ Host other
     #[test]
     fn preview_masks_api_key() {
         let cfg = serde_json::json!({"basalt_extra_args": "--api-key sk-secret123 --api-key=sk-eq456"});
-        let pv = preview_basalt_launch(cfg).unwrap();
+        let pv = preview_basalt_effective(&cfg).unwrap();
         assert!(pv.redacted);
         assert_eq!(pv.args, vec!["--api-key", "[REDACTED]", "--api-key=[REDACTED]"]);
         assert!(!pv.display.contains("sk-secret123"), "{}", pv.display);
@@ -4220,12 +5477,12 @@ Host other
                 "basalt_config_file": "explicit.json",
                 "basalt_extra_args": extra
             });
-            assert!(preview_basalt_launch(cfg.clone()).is_err(), "{}", extra);
+            assert!(preview_basalt_effective(&cfg.clone()).is_err(), "{}", extra);
             assert!(reject_launch_model_args(&launch_config(&cfg)).is_err(), "{}", extra);
         }
         let legacy = serde_json::json!({"basalt_extra_args": "--model foo"});
         assert!(reject_launch_model_args(&launch_config(&legacy)).is_ok());
-        assert!(preview_basalt_launch(legacy).is_ok());
+        assert!(preview_basalt_effective(&legacy).is_ok());
     }
 
     #[test]
@@ -4235,10 +5492,10 @@ Host other
             "basalt_extra_args": "--api-key manualsecret"
         });
         assert_eq!(
-            secrets_from_config(&cfg),
+            secrets_from_effective(&cfg),
             vec!["sk-fieldsecret".to_string(), "manualsecret".to_string()]
         );
-        assert!(secrets_from_config(&serde_json::json!({})).is_empty());
+        assert!(secrets_from_effective(&serde_json::json!({})).is_empty());
     }
 
     #[test]
@@ -4484,10 +5741,10 @@ Host other
     fn current_secret_updated_on_save_settings() {
         let secrets = RwLock::new(vec![]);
         let cfg = serde_json::json!({"basalt_api_key": "sk-first123", "basalt_extra_args": "--api-key manualkey"});
-        set_secrets_from_config(&secrets, &cfg);
+        set_secrets_from_effective(&secrets, &cfg);
         assert_eq!(secrets.read().unwrap().clone(), vec!["sk-first123".to_string(), "manualkey".to_string()]);
         let updated = serde_json::json!({"basalt_api_key": "sk-second456"});
-        set_secrets_from_config(&secrets, &updated);
+        set_secrets_from_effective(&secrets, &updated);
         assert_eq!(secrets.read().unwrap().clone(), vec!["sk-second456".to_string()]);
         secrets.write().unwrap().clear();
         assert!(secrets.read().unwrap().is_empty());
@@ -4681,10 +5938,10 @@ Host other
     fn save_settings_secrets_update_and_stop_clear() {
         let secrets = RwLock::new(vec![]);
         let saved = serde_json::json!({"basalt_api_key": "sk-saved123"});
-        set_secrets_from_config(&secrets, &saved);
+        set_secrets_from_effective(&secrets, &saved);
         assert_eq!(secrets.read().unwrap().clone(), vec!["sk-saved123".to_string()]);
         let respawn = serde_json::json!({"basalt_api_key": "sk-saved123", "basalt_extra_args": "--api-key manual123"});
-        set_secrets_from_config(&secrets, &respawn);
+        set_secrets_from_effective(&secrets, &respawn);
         assert_eq!(
             secrets.read().unwrap().clone(),
             vec!["sk-saved123".to_string(), "manual123".to_string()]
@@ -4697,7 +5954,7 @@ Host other
     fn write_api_key_file_permission_error_removes_file_and_rewrite() {
         let dir = test_dir("key-write-perm");
         let path = dir.join("api-key.9");
-        let write_ok = |p: &Path| Ok(());
+        let write_ok = |_p: &Path| Ok(());
         write_api_key_file_with(&path, "first", write_ok).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
         // Sequential rewrite replaces content.
@@ -4723,18 +5980,1809 @@ Host other
     #[test]
     fn preview_masks_api_key_starting_with_dash() {
         let cfg = serde_json::json!({"basalt_extra_args": "--api-key -secret123 --port 1"});
-        let pv = preview_basalt_launch(cfg.clone()).unwrap();
+        let pv = preview_basalt_effective(&cfg.clone()).unwrap();
         assert_eq!(pv.args, vec!["--api-key", "[REDACTED]", "--port", "1"]);
         assert!(pv.redacted);
         assert!(!pv.display.contains("-secret123"), "{}", pv.display);
-        assert_eq!(secrets_from_config(&cfg), vec!["-secret123".to_string()]);
+        assert_eq!(secrets_from_effective(&cfg), vec!["-secret123".to_string()]);
         let lc = launch_config(&cfg);
         assert_eq!(lc.api_key.as_deref(), Some("-secret123"));
         // Known flag right after --api-key is not treated as its value.
         let flag_next = serde_json::json!({"basalt_extra_args": "--api-key --port 1"});
-        let pv2 = preview_basalt_launch(flag_next.clone()).unwrap();
+        let pv2 = preview_basalt_effective(&flag_next.clone()).unwrap();
         assert_eq!(pv2.args, vec!["--api-key", "--port", "1"]);
         assert!(!pv2.redacted);
-        assert!(secrets_from_config(&flag_next).is_empty());
+        assert!(secrets_from_effective(&flag_next).is_empty());
     }
+    // ==================== round6-robust-ui backend tests ====================
+
+    fn test_logger() -> Logger {
+        Logger {
+            logs: Arc::new(Mutex::new(LogBuffer::new())),
+            secrets: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
+    fn recording_events() -> (Events, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+        let rec = Arc::new(Mutex::new(Vec::new()));
+        let r = rec.clone();
+        (
+            Events(Arc::new(move |event, payload| {
+                r.lock().unwrap().push((event.to_string(), payload));
+            })),
+            rec,
+        )
+    }
+
+    fn test_store_empty(tag: &str) -> (SettingsStore, PathBuf, PathBuf, PathBuf, Logger) {
+        let base = test_dir(tag);
+        let app_dir = base.join("basalt-manager");
+        let cfg = app_dir.join("config.json");
+        let sec = app_dir.join("secrets").join("api_key");
+        let logger = test_logger();
+        let store = SettingsStore::load(&cfg, &sec, &logger);
+        (store, base, cfg, sec, logger)
+    }
+
+    fn test_store_with_config(tag: &str, config: &serde_json::Value) -> (SettingsStore, PathBuf, PathBuf, PathBuf, Logger) {
+        let base = test_dir(tag);
+        let app_dir = base.join("basalt-manager");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let cfg = app_dir.join("config.json");
+        let sec = app_dir.join("secrets").join("api_key");
+        std::fs::write(&cfg, serde_json::to_vec(config).unwrap()).unwrap();
+        let logger = test_logger();
+        let store = SettingsStore::load(&cfg, &sec, &logger);
+        (store, base, cfg, sec, logger)
+    }
+
+    #[cfg(unix)]
+    fn sh_child(script: &str) -> std::io::Result<Child> {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+    }
+
+    #[cfg(unix)]
+    fn sh_spawn(script: &'static str) -> impl Fn(&TunnelLaunch) -> std::io::Result<Child> + Send + Sync + 'static {
+        move |_launch| sh_child(script)
+    }
+
+    fn tunnel_config_for_test() -> serde_json::Value {
+        serde_json::json!({"tunnel": {
+            "ssh_host": "root@example",
+            "ssh_port": 2222,
+            "remote_spec": "172.19.0.1:8090:127.0.0.1:8080",
+            "keepalive_secs": 30,
+            "restart_delay_secs": 1,
+            "restart_max_attempts": 0
+        }})
+    }
+
+    #[test]
+    fn logs_aggregate_after_redaction_and_seq() {
+        let logger = test_logger();
+        logger.set_secrets(vec!["sk-secret123".to_string()]);
+        logger.line("ssh", "stderr", "error sk-secret123 one");
+        logger.line("ssh", "stderr", "error sk-secret123 one");
+        {
+            let buf = logger.logs.lock().unwrap();
+            let all = buf.since(None);
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].id, 1);
+            assert_eq!(all[0].seq, 2);
+            assert_eq!(all[0].count, 2);
+            assert_eq!(all[0].text, "error [REDACTED] one");
+            let since = buf.since(Some(1));
+            assert_eq!(since.len(), 1);
+            assert_eq!(since[0].seq, 2);
+            assert_eq!(since[0].count, 2);
+        }
+        // Updated tail is bumped with a new seq so pollers see it once more.
+        logger.line("ssh", "stderr", "other line");
+        logger.line("ssh", "stderr", "other line");
+        let all = logger.logs.lock().unwrap().since(None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].id, 3);
+        assert_eq!(all[1].seq, 4);
+        assert_eq!(all[1].count, 2);
+        // 100 identical lines -> one record count=100.
+        for _ in 0..100 {
+            logger.line("basalt", "stdout", "same line");
+        }
+        let all = logger.logs.lock().unwrap().since(None);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[2].count, 100);
+    }
+
+    #[test]
+    fn logs_repeat_does_not_take_capacity() {
+        let mut buf = LogBuffer::new();
+        for i in 0..LOG_CAP {
+            buf.push("basalt", "stdout", format!("line {}", i));
+        }
+        assert_eq!(buf.lines.len(), LOG_CAP);
+        for _ in 0..50 {
+            buf.push("basalt", "stdout", format!("line {}", LOG_CAP - 1));
+        }
+        assert_eq!(buf.lines.len(), LOG_CAP);
+        let tail = buf.lines.back().unwrap();
+        assert_eq!(tail.count, 51);
+        assert_eq!(tail.id, LOG_CAP as u64);
+        buf.push("basalt", "stdout", "new".to_string());
+        assert_eq!(buf.lines.len(), LOG_CAP);
+        assert_eq!(buf.lines.front().unwrap().id, 2);
+        assert_eq!(buf.lines.back().unwrap().text, "new");
+    }
+
+    #[test]
+    fn logger_app_logs_source_app_and_redacts() {
+        let logger = test_logger();
+        logger.set_secrets(vec!["sk-secret123".to_string()]);
+        logger.app("stderr", "app message sk-secret123");
+        let all = logger.logs.lock().unwrap().since(None);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].source, "app");
+        assert_eq!(all[0].stream, "stderr");
+        assert_eq!(all[0].text, "app message [REDACTED]");
+    }
+
+    #[test]
+    fn store_save_persists_selected_model_and_view() {
+        let (mut store, base, cfg, sec, logger) = test_store_empty("store-save");
+        let events = Events::noop();
+        store.set_selected_model("m1".to_string(), &logger, &events).unwrap();
+        assert_eq!(store.selected_model().as_deref(), Some("m1"));
+        let res = store
+            .save_form(&serde_json::json!({"basalt_path": "/opt/basalt"}), &logger, &events)
+            .unwrap();
+        assert_eq!(res, SaveResult { has_api_key: false, basalt_extra_args: String::new() });
+        let disk = read_json(&cfg);
+        assert_eq!(disk["selected_model"], serde_json::json!("m1"));
+        assert_eq!(disk["basalt_path"], serde_json::json!("/opt/basalt"));
+        let view = store.settings_view();
+        assert!(view.get("basalt_api_key").is_none());
+        assert_eq!(view["has_api_key"], serde_json::json!(false));
+        assert!(view["migration_error"].is_null());
+        drop(store);
+        let reloaded = SettingsStore::load(&cfg, &sec, &logger);
+        assert_eq!(reloaded.selected_model().as_deref(), Some("m1"));
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn store_broken_config_backup_and_event() {
+        let base = test_dir("store-broken");
+        let app_dir = base.join("basalt-manager");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let cfg = app_dir.join("config.json");
+        let sec = app_dir.join("secrets").join("api_key");
+        std::fs::write(&cfg, b"{not json").unwrap();
+        let logger = test_logger();
+        let mut store = SettingsStore::load(&cfg, &sec, &logger);
+        let bak = cfg.with_extension("json.bak");
+        assert_eq!(store.corrupted_backup.as_deref(), Some(bak.as_path()));
+        assert_eq!(std::fs::read(&bak).unwrap(), b"{not json");
+        assert!(store.config().as_object().unwrap().is_empty());
+        assert!(logger.logs.lock().unwrap().since(None).iter().any(|l| l.source == "app"));
+
+        // Corrupted disk at save time: back up and emit config-corrupted, still save.
+        std::fs::write(&cfg, b"{bad again").unwrap();
+        let (events, recorded) = recording_events();
+        store
+            .save_form(&serde_json::json!({"basalt_path": "/opt/basalt"}), &logger, &events)
+            .unwrap();
+        assert_eq!(std::fs::read(&bak).unwrap(), b"{bad again");
+        assert_eq!(read_json(&cfg)["basalt_path"], serde_json::json!("/opt/basalt"));
+        let rec = recorded.lock().unwrap();
+        assert!(rec.iter().any(|(e, _)| e == "config-corrupted"));
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn store_parallel_commands_keep_config_valid() {
+        let (store, base, cfg, _sec, logger) = test_store_empty("store-parallel");
+        let store = Arc::new(Mutex::new(store));
+        let mut handles = vec![];
+        for i in 0..8 {
+            let s = store.clone();
+            let lg = logger.clone();
+            handles.push(std::thread::spawn(move || {
+                let ev = Events::noop();
+                let mut guard = s.lock().unwrap();
+                guard
+                    .save_form(&serde_json::json!({"field_key": format!("v{}", i)}), &lg, &ev)
+                    .unwrap();
+                guard.set_selected_model(format!("m{}", i), &lg, &ev).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let disk = read_json(&cfg);
+        assert!(disk["field_key"].as_str().unwrap().starts_with('v'));
+        assert!(disk["selected_model"].as_str().unwrap().starts_with('m'));
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn secret_save_replaces_without_leaving_old() {
+        let (mut store, base, cfg, sec, logger) = test_store_empty("secret-new");
+        let events = Events::noop();
+        let res = store
+            .save_form(
+                &serde_json::json!({"basalt_api_key": "sk-new123", "basalt_extra_args": "--ctx-size 8192"}),
+                &logger,
+                &events,
+            )
+            .unwrap();
+        assert!(res.has_api_key);
+        assert_eq!(res.basalt_extra_args, "--ctx-size 8192");
+        let disk = read_json(&cfg);
+        assert!(disk.get("basalt_api_key").is_none());
+        assert_eq!(disk["basalt_extra_args"], serde_json::json!("--ctx-size 8192"));
+        assert_eq!(std::fs::read_to_string(&sec).unwrap(), "sk-new123\n");
+        assert_eq!(logger.secrets.read().unwrap().clone(), vec!["sk-new123".to_string()]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&sec).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(sec.parent().unwrap()).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        store
+            .save_form(&serde_json::json!({"basalt_api_key": "sk-second456"}), &logger, &events)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&sec).unwrap(), "sk-second456\n");
+        let olds: Vec<_> = std::fs::read_dir(sec.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("api_key.old."))
+            .collect();
+        assert!(olds.is_empty());
+        assert_eq!(logger.secrets.read().unwrap().clone(), vec!["sk-second456".to_string()]);
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn replace_secret_file_with_failure_matrix() {
+        let mk = |tag: &str| -> (PathBuf, PathBuf, PathBuf, Logger) {
+            let base = test_dir(tag);
+            let secret = base.join("secrets").join("api_key");
+            std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+            std::fs::write(&secret, b"old-key\n").unwrap();
+            let cfg = base.join("config.json");
+            std::fs::write(&cfg, b"{\"old\":true}").unwrap();
+            (base, secret, cfg, test_logger())
+        };
+
+        // rename active->old fails: old active stays, config untouched.
+        let (base, secret, cfg, logger) = mk("replace-rename1");
+        let renamed = std::cell::Cell::new(0u32);
+        let rename = |from: &Path, to: &Path| {
+            renamed.set(renamed.get() + 1);
+            if renamed.get() == 1 {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "rename1 fail"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        let remove = |p: &Path| std::fs::remove_file(p);
+        let write_cfg = |_p: &Path, _v: &serde_json::Value| Ok(());
+        let ops = SecretOps { rename: &rename, remove: &remove, set_perms: &set_secret_perms, write_config: &write_cfg };
+        assert!(replace_secret_file_with(&ops, &secret, "new-key", &cfg, &serde_json::json!({"old": false}), &logger).is_err());
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "old-key\n");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "{\"old\":true}");
+        remove_dir(&base);
+
+        // rename tmp->active fails: old restored.
+        let (base, secret, cfg, logger) = mk("replace-rename2");
+        let renamed = std::cell::Cell::new(0u32);
+        let rename = |from: &Path, to: &Path| {
+            renamed.set(renamed.get() + 1);
+            if renamed.get() == 2 {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "rename2 fail"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        let remove = |p: &Path| std::fs::remove_file(p);
+        let write_cfg = |_p: &Path, _v: &serde_json::Value| Ok(());
+        let ops = SecretOps { rename: &rename, remove: &remove, set_perms: &set_secret_perms, write_config: &write_cfg };
+        assert!(replace_secret_file_with(&ops, &secret, "new-key", &cfg, &serde_json::json!({"old": false}), &logger).is_err());
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "old-key\n");
+        let leftovers: Vec<_> = std::fs::read_dir(secret.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".old.") || e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers after rollback");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "{\"old\":true}");
+        remove_dir(&base);
+
+        // perms failure leaves old active, removes tmp.
+        let (base, secret, cfg, logger) = mk("replace-perms");
+        let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+        let remove = |p: &Path| std::fs::remove_file(p);
+        let write_cfg = |_p: &Path, _v: &serde_json::Value| Ok(());
+        let perms = |_p: &Path| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "chmod denied"));
+        let ops = SecretOps { rename: &rename, remove: &remove, set_perms: &perms, write_config: &write_cfg };
+        let err = replace_secret_file_with(&ops, &secret, "new-key", &cfg, &serde_json::json!({"old": false}), &logger).unwrap_err();
+        assert!(err.contains("права"), "{}", err);
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "old-key\n");
+        let tmps: Vec<_> = std::fs::read_dir(secret.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(tmps.is_empty());
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "{\"old\":true}");
+        remove_dir(&base);
+
+        // config write failure removes new active and restores old.
+        let (base, secret, cfg, logger) = mk("replace-config");
+        let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+        let remove = |p: &Path| std::fs::remove_file(p);
+        let write_cfg = |_p: &Path, _v: &serde_json::Value| Err("config write failed".to_string());
+        let ops = SecretOps { rename: &rename, remove: &remove, set_perms: &set_secret_perms, write_config: &write_cfg };
+        let err = replace_secret_file_with(&ops, &secret, "new-key", &cfg, &serde_json::json!({"old": false}), &logger).unwrap_err();
+        assert!(err.contains("config write failed"));
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "old-key\n");
+        let leftovers: Vec<_> = std::fs::read_dir(secret.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".old."))
+            .collect();
+        assert!(leftovers.is_empty());
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "{\"old\":true}");
+        remove_dir(&base);
+
+        // old delete failure after success = warning only, new active stays.
+        let (base, secret, cfg, logger) = mk("replace-old-delete");
+        let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+        let remove = |p: &Path| {
+            if p.to_string_lossy().contains(".old.") {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "old delete denied"))
+            } else {
+                std::fs::remove_file(p)
+            }
+        };
+        let write_cfg = |p: &Path, v: &serde_json::Value| {
+            std::fs::write(p, serde_json::to_vec(v).unwrap()).map_err(|e| e.to_string())
+        };
+        let ops = SecretOps { rename: &rename, remove: &remove, set_perms: &set_secret_perms, write_config: &write_cfg };
+        replace_secret_file_with(&ops, &secret, "new-key", &cfg, &serde_json::json!({"new": true}), &logger).unwrap();
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "new-key\n");
+        assert_eq!(read_json(&cfg)["new"], serde_json::json!(true));
+        let old_count = std::fs::read_dir(secret.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".old."))
+            .count();
+        assert_eq!(old_count, 1);
+        assert!(logger.logs.lock().unwrap().since(None).iter().any(|l| l.source == "app"));
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn clear_secret_order_and_failures() {
+        let base = test_dir("clear-ops");
+        let secret = base.join("secrets").join("api_key");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, b"new-key\n").unwrap();
+        let stale = secret.parent().unwrap().join("api_key.old.123");
+        std::fs::write(&stale, b"old-key\n").unwrap();
+        let cfg = base.join("config.json");
+        std::fs::write(&cfg, b"{\"old\":true}").unwrap();
+        let logger = test_logger();
+        let mode = std::cell::Cell::new(0u8);
+        let remove = |p: &Path| {
+            let is_old = p.to_string_lossy().contains(".old.");
+            match mode.get() {
+                0 if is_old => Err(std::io::Error::new(std::io::ErrorKind::Other, "old delete fail")),
+                1 if !is_old => Err(std::io::Error::new(std::io::ErrorKind::Other, "active delete fail")),
+                _ => std::fs::remove_file(p),
+            }
+        };
+        let write_cfg = |p: &Path, v: &serde_json::Value| {
+            std::fs::write(p, serde_json::to_vec(v).unwrap()).map_err(|e| e.to_string())
+        };
+        let ops = SecretOps {
+            rename: &|from, to| std::fs::rename(from, to),
+            remove: &remove,
+            set_perms: &set_secret_perms,
+            write_config: &write_cfg,
+        };
+        // Stale delete fails first: active is not deleted.
+        assert!(clear_secret_file_with(&ops, &secret, &cfg, &serde_json::json!({"new": 1})).is_err());
+        assert!(secret.exists());
+        assert!(stale.exists());
+        // Active delete fails after stale removed.
+        mode.set(1);
+        assert!(clear_secret_file_with(&ops, &secret, &cfg, &serde_json::json!({"new": 1})).is_err());
+        assert!(secret.exists());
+        assert!(!stale.exists());
+        // Retry succeeds.
+        mode.set(2);
+        clear_secret_file_with(&ops, &secret, &cfg, &serde_json::json!({"new": 1})).unwrap();
+        assert!(!secret.exists());
+        assert_eq!(read_json(&cfg)["new"], serde_json::json!(1));
+        remove_dir(&base);
+
+        // Config write failure: active untouched and remove never called.
+        let base = test_dir("clear-config-fail");
+        let secret = base.join("secrets").join("api_key");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, b"keep-key\n").unwrap();
+        let cfg = base.join("config.json");
+        std::fs::write(&cfg, b"{\"old\":true}").unwrap();
+        let removed = std::cell::Cell::new(0u32);
+        let remove = |p: &Path| {
+            removed.set(removed.get() + 1);
+            std::fs::remove_file(p)
+        };
+        let write_fail = |_p: &Path, _v: &serde_json::Value| Err("config fail".to_string());
+        let ops = SecretOps {
+            rename: &|from, to| std::fs::rename(from, to),
+            remove: &remove,
+            set_perms: &set_secret_perms,
+            write_config: &write_fail,
+        };
+        assert!(clear_secret_file_with(&ops, &secret, &cfg, &serde_json::json!({"new": 2})).is_err());
+        assert_eq!(removed.get(), 0);
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "keep-key\n");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "{\"old\":true}");
+        let _ = logger;
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn clear_store_success_stale_old_and_restart() {
+        let (mut store, base, cfg, sec, logger) = test_store_empty("clear-store");
+        let events = Events::noop();
+        store
+            .save_form(
+                &serde_json::json!({"basalt_api_key": "sk-first123", "basalt_extra_args": "--port 1"}),
+                &logger,
+                &events,
+            )
+            .unwrap();
+        // Simulate a leftover .old from a failed old-delete on replace.
+        let stale = sec.parent().unwrap().join("api_key.old.999");
+        std::fs::write(&stale, b"sk-older789\n").unwrap();
+        let res = store
+            .save_form(&serde_json::json!({"basalt_api_key_clear": true}), &logger, &events)
+            .unwrap();
+        assert_eq!(res, SaveResult { has_api_key: false, basalt_extra_args: "--port 1".to_string() });
+        assert!(!sec.exists());
+        assert!(!stale.exists());
+        let disk = read_json(&cfg);
+        assert!(disk.get("basalt_api_key").is_none());
+        assert!(logger.secrets.read().unwrap().is_empty());
+        drop(store);
+        // Restart must not resurrect a cleared key.
+        let reloaded = SettingsStore::load(&cfg, &sec, &logger);
+        assert!(!reloaded.has_api_key());
+        assert!(reloaded.api_key.is_none());
+        remove_dir(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_store_delete_failure_keeps_has_api_key() {
+        let (mut store, base, _cfg, sec, logger) = test_store_empty("clear-store-fail");
+        let events = Events::noop();
+        store
+            .save_form(&serde_json::json!({"basalt_api_key": "sk-first123"}), &logger, &events)
+            .unwrap();
+        // Make active undeletable by replacing it with a non-empty directory.
+        std::fs::remove_file(&sec).unwrap();
+        std::fs::create_dir_all(sec.join("blocked")).unwrap();
+        let err = store
+            .save_form(&serde_json::json!({"basalt_api_key_clear": true}), &logger, &events)
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(store.has_api_key());
+        assert_eq!(store.api_key.as_deref(), Some("sk-first123"));
+        assert!(logger.secrets.read().unwrap().contains(&"sk-first123".to_string()));
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn crash_recovery_old_rules() {
+        // Active missing, multiple valid .old -> newest restored, rest removed.
+        let base = test_dir("recover-missing");
+        let secret = base.join("secrets").join("api_key");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(secret.parent().unwrap().join("api_key.old.10"), b"older\n").unwrap();
+        std::fs::write(secret.parent().unwrap().join("api_key.old.20"), b"newer\n").unwrap();
+        let logger = test_logger();
+        let cfg = base.join("config.json");
+        let store = SettingsStore::load(&cfg, &secret, &logger);
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "newer\n");
+        assert_eq!(store.api_key.as_deref(), Some("newer"));
+        assert!(store.has_api_key());
+        assert!(!secret.parent().unwrap().join("api_key.old.10").exists());
+        assert!(!secret.parent().unwrap().join("api_key.old.20").exists());
+        remove_dir(&base);
+
+        // Active empty + valid .old -> restored.
+        let base = test_dir("recover-empty");
+        let secret = base.join("secrets").join("api_key");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, b"").unwrap();
+        std::fs::write(secret.parent().unwrap().join("api_key.old.5"), b"restored\n").unwrap();
+        let logger = test_logger();
+        let store = SettingsStore::load(&base.join("config.json"), &secret, &logger);
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "restored\n");
+        assert!(store.has_api_key());
+        remove_dir(&base);
+
+        // Active nonempty + stale .old -> active wins, stale removed.
+        let base = test_dir("recover-active");
+        let secret = base.join("secrets").join("api_key");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, b"current\n").unwrap();
+        std::fs::write(secret.parent().unwrap().join("api_key.old.7"), b"stale\n").unwrap();
+        let logger = test_logger();
+        let store = SettingsStore::load(&base.join("config.json"), &secret, &logger);
+        assert_eq!(store.api_key.as_deref(), Some("current"));
+        assert!(!secret.parent().unwrap().join("api_key.old.7").exists());
+        remove_dir(&base);
+
+        // Active missing + valid + invalid .old -> valid restored, invalid removed.
+        let base = test_dir("recover-mixed");
+        let secret = base.join("secrets").join("api_key");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(secret.parent().unwrap().join("api_key.old.100"), b"valid\n").unwrap();
+        std::fs::write(secret.parent().unwrap().join("api_key.old.200"), b"").unwrap();
+        let logger = test_logger();
+        let store = SettingsStore::load(&base.join("config.json"), &secret, &logger);
+        assert_eq!(store.api_key.as_deref(), Some("valid"));
+        assert!(!secret.parent().unwrap().join("api_key.old.100").exists());
+        assert!(!secret.parent().unwrap().join("api_key.old.200").exists());
+        remove_dir(&base);
+
+        // Active missing + only invalid .old -> kept until active exists.
+        let base = test_dir("recover-invalid");
+        let secret = base.join("secrets").join("api_key");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        let invalid = secret.parent().unwrap().join("api_key.old.300");
+        std::fs::write(&invalid, b"").unwrap();
+        let logger = test_logger();
+        let store = SettingsStore::load(&base.join("config.json"), &secret, &logger);
+        assert!(!store.has_api_key());
+        assert!(invalid.exists());
+        assert!(logger.logs.lock().unwrap().since(None).iter().any(|l| l.source == "app"));
+        std::fs::write(&secret, b"here\n").unwrap();
+        let store2 = SettingsStore::load(&base.join("config.json"), &secret, &logger);
+        assert!(store2.has_api_key());
+        assert!(!invalid.exists());
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn payload_type_validation_and_empty_key_noop() {
+        let (mut store, base, cfg, sec, logger) = test_store_empty("payload-types");
+        let events = Events::noop();
+        store
+            .save_form(&serde_json::json!({"basalt_api_key": "sk-first123", "basalt_path": "/opt"}), &logger, &events)
+            .unwrap();
+        let cfg_bytes = std::fs::read(&cfg).unwrap();
+        let sec_bytes = std::fs::read(&sec).unwrap();
+        for bad in [
+            serde_json::json!({"basalt_api_key": 123}),
+            serde_json::json!({"basalt_api_key": null}),
+            serde_json::json!({"basalt_api_key": ["x"]}),
+            serde_json::json!({"basalt_api_key_clear": "yes"}),
+            serde_json::json!({"basalt_api_key_clear": 1}),
+            serde_json::json!({"basalt_api_key_clear": null}),
+            serde_json::json!({"basalt_api_key": "sk-new123", "basalt_api_key_clear": true}),
+        ] {
+            assert!(store.save_form(&bad, &logger, &events).is_err(), "{}", bad);
+        }
+        assert_eq!(std::fs::read(&cfg).unwrap(), cfg_bytes);
+        assert_eq!(std::fs::read(&sec).unwrap(), sec_bytes);
+        // Empty string without clear: key untouched, other fields saved.
+        let res = store
+            .save_form(&serde_json::json!({"basalt_api_key": "", "basalt_path": "/new"}), &logger, &events)
+            .unwrap();
+        assert!(res.has_api_key);
+        assert_eq!(std::fs::read_to_string(&sec).unwrap(), "sk-first123\n");
+        assert_eq!(read_json(&cfg)["basalt_path"], serde_json::json!("/new"));
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn strip_manual_api_key_forms_and_errors() {
+        assert_eq!(
+            strip_manual_api_key("--ctx-size 8192 --api-key sk-test --threads 8").unwrap(),
+            ("--ctx-size 8192 --threads 8".to_string(), Some("sk-test".to_string()))
+        );
+        assert_eq!(
+            strip_manual_api_key("--api-key sk-test --threads 8").unwrap(),
+            ("--threads 8".to_string(), Some("sk-test".to_string()))
+        );
+        assert_eq!(
+            strip_manual_api_key("--ctx-size 8192 --api-key sk-test").unwrap(),
+            ("--ctx-size 8192".to_string(), Some("sk-test".to_string()))
+        );
+        assert_eq!(
+            strip_manual_api_key("--api-key=sk-eq123 --threads 8").unwrap(),
+            ("--threads 8".to_string(), Some("sk-eq123".to_string()))
+        );
+        assert_eq!(
+            strip_manual_api_key("--threads 8 --api-key=sk-eq123").unwrap(),
+            ("--threads 8".to_string(), Some("sk-eq123".to_string()))
+        );
+        assert_eq!(
+            strip_manual_api_key("--a 1 --api-key sk-same123 --b 2 --api-key=sk-same123 --c 3").unwrap(),
+            ("--a 1 --b 2 --c 3".to_string(), Some("sk-same123".to_string()))
+        );
+        // No manual key: byte-for-byte original.
+        let unchanged = "  --ctx-size   8192  ";
+        assert_eq!(strip_manual_api_key(unchanged).unwrap(), (unchanged.to_string(), None));
+        for bad in [
+            "--api-key \"sk-test\"",
+            "--api-key \"sk a b\"",
+            "--api-key=sk-test\"x\"",
+            "--api-key",
+            "--api-key --port 1",
+            "--api-key=",
+            "--api-key= --port 1",
+            "--x \"unclosed",
+            "--api-key sk-one --api-key sk-two",
+            "--api-key=sk-one --api-key sk-two",
+            "--x \"a\" --api-key \"sk-test\"",
+        ] {
+            assert!(strip_manual_api_key(bad).is_err(), "expected Err for {}", bad);
+        }
+        let (args, key) = strip_manual_api_key("  --ctx-size 8192   --api-key sk-test --threads 8  ").unwrap();
+        assert_eq!(key.as_deref(), Some("sk-test"));
+        assert_eq!(args, "  --ctx-size 8192   --threads 8  ".trim_end());
+    }
+
+    #[test]
+    fn migration_loads_field_and_manual() {
+        let (store, base, cfg, sec, logger) = test_store_with_config(
+            "migrate-field",
+            &serde_json::json!({"basalt_api_key": "sk-field123", "basalt_path": "/x"}),
+        );
+        assert!(store.has_api_key());
+        assert_eq!(store.api_key.as_deref(), Some("sk-field123"));
+        assert!(store.migration_error().is_none());
+        assert_eq!(std::fs::read_to_string(&sec).unwrap(), "sk-field123\n");
+        assert!(read_json(&cfg).get("basalt_api_key").is_none());
+        assert!(logger.secrets.read().unwrap().contains(&"sk-field123".to_string()));
+        remove_dir(&base);
+
+        let (store, base, cfg, sec, logger) = test_store_with_config(
+            "migrate-manual",
+            &serde_json::json!({"basalt_extra_args": "--ctx-size 8192 --api-key sk-manual123 --threads 8"}),
+        );
+        assert!(store.has_api_key());
+        assert_eq!(store.api_key.as_deref(), Some("sk-manual123"));
+        assert_eq!(std::fs::read_to_string(&sec).unwrap(), "sk-manual123\n");
+        assert_eq!(read_json(&cfg)["basalt_extra_args"], serde_json::json!("--ctx-size 8192 --threads 8"));
+        assert_eq!(logger.secrets.read().unwrap().clone(), vec!["sk-manual123".to_string()]);
+        remove_dir(&base);
+
+        let (store, base, cfg, sec, _logger) = test_store_with_config(
+            "migrate-dedup",
+            &serde_json::json!({
+                "basalt_api_key": "sk-same123",
+                "basalt_extra_args": "--api-key sk-same123 --port 1"
+            }),
+        );
+        assert!(store.migration_error().is_none());
+        assert_eq!(std::fs::read_to_string(&sec).unwrap(), "sk-same123\n");
+        let disk = read_json(&cfg);
+        assert!(disk.get("basalt_api_key").is_none());
+        assert_eq!(disk["basalt_extra_args"], serde_json::json!("--port 1"));
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn migration_conflict_and_save_clears_error() {
+        let (mut store, base, cfg, sec, logger) = test_store_with_config(
+            "migrate-conflict",
+            &serde_json::json!({
+                "basalt_api_key": "sk-a1234",
+                "basalt_extra_args": "--api-key sk-b1234 --port 1",
+                "basalt_path": "/keep"
+            }),
+        );
+        assert!(store.has_api_key() == false);
+        assert!(store.migration_error().is_some());
+        let before = std::fs::read(&cfg).unwrap();
+        assert_eq!(std::fs::read(&cfg).unwrap(), before);
+        assert!(!sec.exists());
+        let view = store.settings_view();
+        assert!(view.get("basalt_api_key").is_none());
+        assert_eq!(view["has_api_key"], serde_json::json!(false));
+        assert!(view["migration_error"].is_string());
+        // Secrets snapshot still masks both conflicting values.
+        let secrets = logger.secrets.read().unwrap().clone();
+        assert!(secrets.contains(&"sk-a1234".to_string()));
+        assert!(secrets.contains(&"sk-b1234".to_string()));
+        // Retry still reports error, files stay untouched.
+        let events = Events::noop();
+        assert!(store.attempt_migration(&logger, &events).is_err());
+        assert!(store.migration_error().is_some());
+        assert_eq!(std::fs::read(&cfg).unwrap(), before);
+        assert!(!sec.exists());
+        // Fixing extra args on Save migrates and clears migration_error.
+        let res = store
+            .save_form(
+                &serde_json::json!({"basalt_extra_args": "--api-key sk-a1234 --port 1"}),
+                &logger,
+                &events,
+            )
+            .unwrap();
+        assert!(res.has_api_key);
+        assert_eq!(res.basalt_extra_args, "--port 1");
+        assert!(store.migration_error().is_none());
+        assert_eq!(store.api_key.as_deref(), Some("sk-a1234"));
+        assert_eq!(std::fs::read_to_string(&sec).unwrap(), "sk-a1234\n");
+        let disk = read_json(&cfg);
+        assert!(disk.get("basalt_api_key").is_none());
+        assert_eq!(disk["basalt_extra_args"], serde_json::json!("--port 1"));
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn migration_conflict_with_existing_secret() {
+        let base = test_dir("migrate-secret-conflict");
+        let app = base.join("basalt-manager");
+        let cfg = app.join("config.json");
+        let sec = app.join("secrets").join("api_key");
+        std::fs::create_dir_all(sec.parent().unwrap()).unwrap();
+        std::fs::write(&sec, b"sk-disk123\n").unwrap();
+        std::fs::write(&cfg, br#"{"basalt_api_key":"sk-other456"}"#).unwrap();
+        let logger = test_logger();
+        let store = SettingsStore::load(&cfg, &sec, &logger);
+        assert!(store.migration_error().is_some());
+        assert_eq!(store.api_key.as_deref(), Some("sk-disk123"));
+        assert!(store.has_api_key());
+        assert_eq!(std::fs::read_to_string(&sec).unwrap(), "sk-disk123\n");
+        assert_eq!(std::fs::read(&cfg).unwrap(), br#"{"basalt_api_key":"sk-other456"}"#);
+        remove_dir(&base);
+
+        let base = test_dir("migrate-secret-same");
+        let app = base.join("basalt-manager");
+        let cfg = app.join("config.json");
+        let sec = app.join("secrets").join("api_key");
+        std::fs::create_dir_all(sec.parent().unwrap()).unwrap();
+        std::fs::write(&sec, b"sk-same123\n").unwrap();
+        std::fs::write(&cfg, br#"{"basalt_api_key":"sk-same123"}"#).unwrap();
+        let logger = test_logger();
+        let store = SettingsStore::load(&cfg, &sec, &logger);
+        assert!(store.migration_error().is_none());
+        assert_eq!(std::fs::read_to_string(&sec).unwrap(), "sk-same123\n");
+        assert!(read_json(&cfg).get("basalt_api_key").is_none());
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn migration_quoted_value_and_save_retry() {
+        let (mut store, base, cfg, sec, logger) = test_store_with_config(
+            "migrate-quoted",
+            &serde_json::json!({
+                "basalt_extra_args": "--ctx-size 8192 --api-key \"sk-test123\" --threads 8"
+            }),
+        );
+        let before = std::fs::read(&cfg).unwrap();
+        assert!(store.migration_error().is_some());
+        assert!(!sec.exists());
+        assert_eq!(std::fs::read(&cfg).unwrap(), before);
+        let events = Events::noop();
+        let res = store
+            .save_form(
+                &serde_json::json!({"basalt_extra_args": "--ctx-size 8192 --api-key sk-test123 --threads 8"}),
+                &logger,
+                &events,
+            )
+            .unwrap();
+        assert_eq!(res.basalt_extra_args, "--ctx-size 8192 --threads 8");
+        assert!(res.has_api_key);
+        assert!(store.migration_error().is_none());
+        assert_eq!(std::fs::read_to_string(&sec).unwrap(), "sk-test123\n");
+        assert_eq!(read_json(&cfg)["basalt_extra_args"], serde_json::json!("--ctx-size 8192 --threads 8"));
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn save_form_conflict_new_key_vs_manual() {
+        let (mut store, base, cfg, sec, logger) = test_store_empty("save-conflict");
+        let events = Events::noop();
+        let err = store
+            .save_form(
+                &serde_json::json!({"basalt_api_key": "sk-new123", "basalt_extra_args": "--api-key sk-old123"}),
+                &logger,
+                &events,
+            )
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!cfg.exists());
+        assert!(!sec.exists());
+        assert!(store.migration_error().is_none());
+        // Clear + manual is Err too.
+        let err2 = store
+            .save_form(
+                &serde_json::json!({"basalt_api_key_clear": true, "basalt_extra_args": "--api-key sk-old123"}),
+                &logger,
+                &events,
+            )
+            .unwrap_err();
+        assert!(!err2.is_empty());
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn effective_config_preview_and_start_contract() {
+        let (mut store, base, cfg, sec, logger) = test_store_empty("effective-store");
+        let events = Events::noop();
+        store
+            .save_form(
+                &serde_json::json!({
+                    "basalt_path": "/opt/basalt",
+                    "basalt_config_file": "/cfg/base.json",
+                    "basalt_api_key": "sk-stored123"
+                }),
+                &logger,
+                &events,
+            )
+            .unwrap();
+        assert!(read_json(&cfg).get("basalt_api_key").is_none());
+        assert_eq!(std::fs::read_to_string(&sec).unwrap(), "sk-stored123\n");
+
+        let eff = store.effective_config(&serde_json::json!({}));
+        assert_eq!(eff["basalt_api_key"], serde_json::json!("sk-stored123"));
+        let lc = launch_config(&eff);
+        assert_eq!(lc.exe, "/opt/basalt");
+        assert!(lc.needs_api_key_file);
+        assert_eq!(lc.api_key.as_deref(), Some("sk-stored123"));
+        let expected_key_path = api_key_run_path().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            lc.args,
+            vec![
+                "serve".to_string(),
+                "--config".to_string(),
+                "/cfg/base.json".to_string(),
+                "--api-key-file".to_string(),
+                expected_key_path.clone()
+            ]
+        );
+        let pv = preview_basalt_effective(&eff).unwrap();
+        assert_eq!(pv.args, lc.args);
+        assert!(!pv.display.contains("sk-stored123"));
+        assert!(pv.display.contains("--api-key-file"));
+        assert_eq!(secrets_from_effective(&eff), vec!["sk-stored123".to_string()]);
+
+        // Incoming typed key wins for preview/start, not written to config.
+        let eff2 = store.effective_config(&serde_json::json!({"basalt_api_key": "sk-input999", "basalt_path": "/new"}));
+        assert_eq!(eff2["basalt_api_key"], serde_json::json!("sk-input999"));
+        let lc2 = launch_config(&eff2);
+        assert_eq!(lc2.api_key.as_deref(), Some("sk-input999"));
+        assert_eq!(lc2.exe, "/new");
+        assert!(read_json(&cfg).get("basalt_api_key").is_none());
+
+        // Empty key / clear flag do not remove stored key from effective config.
+        let eff3 = store.effective_config(&serde_json::json!({"basalt_api_key": "", "basalt_api_key_clear": true}));
+        assert_eq!(eff3["basalt_api_key"], serde_json::json!("sk-stored123"));
+        assert!(eff3.get("basalt_api_key_clear").is_none());
+        assert_eq!(launch_config(&eff3).api_key.as_deref(), Some("sk-stored123"));
+
+        // per-PID key file path with key is 0600.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let run_dir = base.join("run");
+            let key_path = run_dir.join("api-key.4242");
+            write_api_key_file(&key_path, lc.api_key.as_deref().unwrap()).unwrap();
+            assert_eq!(std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn effective_config_during_migration_error_masks_manual() {
+        let (store, base, _cfg, _sec, logger) = test_store_with_config(
+            "effective-error",
+            &serde_json::json!({
+                "basalt_api_key": "sk-a1234",
+                "basalt_extra_args": "--api-key sk-b1234 --port 1"
+            }),
+        );
+        assert!(store.migration_error().is_some());
+        let eff = store.effective_config(&serde_json::json!({}));
+        assert!(eff.get("basalt_api_key").is_none());
+        assert_eq!(eff["basalt_extra_args"], serde_json::json!("--api-key sk-b1234 --port 1"));
+        let pv = preview_basalt_effective(&eff).unwrap();
+        assert_eq!(pv.args, vec!["--api-key", "[REDACTED]", "--port", "1"]);
+        assert!(pv.redacted);
+        assert!(!pv.display.contains("sk-b1234"));
+        assert_eq!(secrets_from_effective(&eff), vec!["sk-b1234".to_string()]);
+        assert!(logger.secrets.read().unwrap().contains(&"sk-b1234".to_string()));
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn parse_u64_field_and_save_validation() {
+        let tunnel = serde_json::json!({});
+        assert_eq!(parse_u64_field(Some(&tunnel), "ssh_port", 22, 1, 65535, "порт SSH").unwrap(), 22);
+        assert_eq!(parse_u64_field(None, "ssh_port", 22, 1, 65535, "порт SSH").unwrap(), 22);
+        assert_eq!(parse_u64_field(Some(&serde_json::json!({"ssh_port": 1})), "ssh_port", 22, 1, 65535, "порт SSH").unwrap(), 1);
+        assert_eq!(parse_u64_field(Some(&serde_json::json!({"ssh_port": 65535})), "ssh_port", 22, 1, 65535, "порт SSH").unwrap(), 65535);
+        for bad in [serde_json::json!(null), serde_json::json!("22"), serde_json::json!(1.5), serde_json::json!(-1), serde_json::json!(true)] {
+            let t = serde_json::json!({"ssh_port": bad});
+            let err = parse_u64_field(Some(&t), "ssh_port", 22, 1, 65535, "порт SSH").unwrap_err();
+            assert!(err.contains("ожидалось целое число от 1 до 65535"), "{}", err);
+            assert!(err.contains("порт SSH"), "{}", err);
+        }
+        for bad in [0u64, 65536] {
+            let t = serde_json::json!({"ssh_port": bad});
+            let err = parse_u64_field(Some(&t), "ssh_port", 22, 1, 65535, "порт SSH").unwrap_err();
+            assert!(err.contains("должно быть от 1 до 65535"), "{}", err);
+            assert!(err.contains("порт SSH"), "{}", err);
+        }
+        assert_eq!(parse_u64_field(Some(&serde_json::json!({"keepalive_secs": 0})), "keepalive_secs", 30, 0, 3600, "сек").unwrap(), 0);
+        assert_eq!(parse_u64_field(Some(&serde_json::json!({"keepalive_secs": 3600})), "keepalive_secs", 30, 0, 3600, "сек").unwrap(), 3600);
+        assert!(parse_u64_field(Some(&serde_json::json!({"keepalive_secs": 3601})), "keepalive_secs", 30, 0, 3600, "сек").is_err());
+        assert!(parse_u64_field(Some(&serde_json::json!({"restart_delay_secs": 0})), "restart_delay_secs", 10, 1, 3600, "сек").is_err());
+        assert_eq!(parse_u64_field(Some(&serde_json::json!({"restart_max_attempts": 1000})), "restart_max_attempts", 0, 0, 1000, "попыток").unwrap(), 1000);
+        assert!(parse_u64_field(Some(&serde_json::json!({"restart_max_attempts": 1001})), "restart_max_attempts", 0, 0, 1000, "попыток").is_err());
+
+        // parse_tunnel_launch rejects bad keepalive / port types.
+        let bad_keepalive = serde_json::json!({"tunnel": {
+            "ssh_host": "h", "remote_spec": "172.19.0.1:8090:127.0.0.1:8080", "keepalive_secs": "30"
+        }});
+        assert!(parse_tunnel_launch(&bad_keepalive).is_err());
+        let bad_port = serde_json::json!({"tunnel": {
+            "ssh_host": "h", "remote_spec": "172.19.0.1:8090:127.0.0.1:8080", "ssh_port": null
+        }});
+        assert!(parse_tunnel_launch(&bad_port).is_err());
+
+        // save_form validates before any write.
+        let (mut store, base, cfg, _sec, logger) = test_store_with_config("save-validate", &serde_json::json!({"basalt_path": "/keep"}));
+        let before = std::fs::read(&cfg).unwrap();
+        let events = Events::noop();
+        for field in [
+            serde_json::json!({"tunnel": {"ssh_port": 0}}),
+            serde_json::json!({"tunnel": {"ssh_port": "22"}}),
+            serde_json::json!({"tunnel": {"ssh_port": null}}),
+            serde_json::json!({"tunnel": {"keepalive_secs": 3601}}),
+            serde_json::json!({"tunnel": {"restart_delay_secs": 0}}),
+            serde_json::json!({"tunnel": {"restart_max_attempts": 1001}}),
+            serde_json::json!({"tunnel": {"remote_spec": "bad"}}),
+        ] {
+            assert!(store.save_form(&field, &logger, &events).is_err(), "{}", field);
+        }
+        assert_eq!(std::fs::read(&cfg).unwrap(), before);
+        assert_eq!(store.config()["basalt_path"], serde_json::json!("/keep"));
+        remove_dir(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_start_probe_normal_status_and_cleanup() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tunnel = Arc::new(Mutex::new(TunnelState::default()));
+            let logs = Arc::new(Mutex::new(LogBuffer::new()));
+            let secrets = Arc::new(RwLock::new(Vec::new()));
+            let res = start_tunnel_with(
+                tunnel.clone(),
+                logs.clone(),
+                secrets.clone(),
+                tunnel_config_for_test(),
+                sh_spawn("sleep 5"),
+                Duration::from_millis(80),
+                Events::noop(),
+            )
+            .await
+            .unwrap();
+            assert!(res.contains("Туннель запущен"), "{}", res);
+            {
+                let mut st = tunnel.lock().unwrap();
+                assert!(st.active);
+                assert!(!st.starting);
+                assert!(st.child.is_some());
+                assert_eq!(tunnel_status_of(&mut st), "running:0s");
+                let (child, was_active) = take_tunnel_for_stop(&mut st);
+                assert!(was_active);
+                if let Some(mut c) = child {
+                    let _ = c.kill().await;
+                }
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_start_early_exit_reports_stderr() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tunnel = Arc::new(Mutex::new(TunnelState::default()));
+            let logs = Arc::new(Mutex::new(LogBuffer::new()));
+            let secrets = Arc::new(RwLock::new(Vec::new()));
+            let started = Instant::now();
+            let res = start_tunnel_with(
+                tunnel.clone(),
+                logs.clone(),
+                secrets.clone(),
+                tunnel_config_for_test(),
+                sh_spawn("echo boom >&2; exit 7"),
+                TUNNEL_START_PROBE,
+                Events::noop(),
+            )
+            .await;
+            let elapsed = started.elapsed();
+            let err = res.unwrap_err();
+            assert!(err.contains("Не удалось подключиться"), "{}", err);
+            assert!(err.contains("boom"), "{}", err);
+            assert!(elapsed < TUNNEL_START_PROBE, "early exit should not wait full probe: {:?}", elapsed);
+            let lines = logs.lock().unwrap().since(None);
+            assert!(lines.iter().any(|l| l.source == "app" && l.stream == "stderr"
+                && l.text == "Туннель: ssh завершился до подключения: boom"), "{:?}", lines);
+            let mut st = tunnel.lock().unwrap();
+            assert!(!st.active);
+            assert!(!st.starting);
+            assert!(st.child.is_none());
+            assert!(st.started_at.is_none());
+            assert_eq!(tunnel_status_of(&mut st), "stopped");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_start_spawn_failure_cleanup() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tunnel = Arc::new(Mutex::new(TunnelState::default()));
+            let logs = Arc::new(Mutex::new(LogBuffer::new()));
+            let secrets = Arc::new(RwLock::new(Vec::new()));
+            let res = start_tunnel_with(
+                tunnel.clone(),
+                logs.clone(),
+                secrets.clone(),
+                tunnel_config_for_test(),
+                |_l| Err(std::io::Error::new(std::io::ErrorKind::Other, "no ssh")),
+                Duration::from_millis(80),
+                Events::noop(),
+            )
+            .await;
+            let err = res.unwrap_err();
+            assert!(err.contains("Не удалось запустить ssh"), "{}", err);
+            let lines = logs.lock().unwrap().since(None);
+            assert!(lines.iter().any(|l| l.source == "app" && l.stream == "stderr"
+                && l.text == "Туннель: ошибка запуска ssh: no ssh"), "{:?}", lines);
+            let st = tunnel.lock().unwrap();
+            assert!(!st.active);
+            assert!(!st.starting);
+            assert!(st.child.is_none());
+            assert!(st.started_at.is_none());
+            assert!(st.launch.is_none());
+            assert_eq!(st.session_id, 2);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_stop_during_probe_returns_cancel() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tunnel = Arc::new(Mutex::new(TunnelState::default()));
+            let logs = Arc::new(Mutex::new(LogBuffer::new()));
+            let secrets = Arc::new(RwLock::new(Vec::new()));
+            let handle = tokio::spawn(start_tunnel_with(
+                tunnel.clone(),
+                logs.clone(),
+                secrets.clone(),
+                tunnel_config_for_test(),
+                sh_spawn("sleep 5"),
+                Duration::from_secs(2),
+                Events::noop(),
+            ));
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            {
+                let mut st = tunnel.lock().unwrap();
+                assert!(st.starting);
+                assert_eq!(tunnel_status_of(&mut st), "starting");
+                let (child, was_active) = take_tunnel_for_stop(&mut st);
+                assert!(was_active);
+                if let Some(mut c) = child {
+                    let _ = c.kill().await;
+                }
+            }
+            let res = handle.await.unwrap();
+            assert_eq!(res.unwrap(), "Туннель остановлен");
+            let st = tunnel.lock().unwrap();
+            assert!(!st.active);
+            assert!(!st.starting);
+            assert!(st.child.is_none());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_status_starting_is_read_only() {
+        let mut state = TunnelState {
+            active: true,
+            starting: true,
+            child: Some(fake_child("exit 1")),
+            ..Default::default()
+        };
+        assert_eq!(tunnel_status_of(&mut state), "starting");
+        assert!(state.child.is_some(), "status must not reap while starting");
+        assert!(tunnel_running(&mut state));
+        assert!(state.child.is_some());
+        if let Some(mut c) = state.child.take() {
+            let _ = c.start_kill();
+            let _ = reap_fake(c);
+        }
+        assert_eq!(tunnel_status_line(false, true, true, false, 0), "starting");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_short_sessions_emit_one_event_and_fail() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tunnel = Arc::new(Mutex::new(TunnelState {
+                active: true,
+                session_id: 1,
+                child: Some(sh_child("exit 0").unwrap()),
+                ..Default::default()
+            }));
+            let logger = test_logger();
+            let (events, recorded) = recording_events();
+            let launch = TunnelLaunch {
+                host: "h".into(),
+                port: 22,
+                remote: "1:2:3:4".into(),
+                keepalive: 30,
+                delay_secs: 0,
+                max_attempts: 3,
+            };
+            tunnel_supervisor_with(
+                tunnel.clone(),
+                1,
+                sh_spawn("exit 0"),
+                launch,
+                logger,
+                events,
+                Instant::now(),
+                None,
+                Arc::new(Mutex::new(None)),
+                Duration::from_millis(10),
+            )
+            .await;
+            let st = tunnel.lock().unwrap();
+            assert!(!st.active);
+            let rec = recorded.lock().unwrap();
+            let restarting: Vec<_> = rec.iter().filter(|(e, _)| e == "tunnel-restarting").collect();
+            let failed: Vec<_> = rec.iter().filter(|(e, _)| e == "tunnel-restart-failed").collect();
+            assert_eq!(restarting.len(), 1, "{:?}", *rec);
+            assert_eq!(restarting[0].1["attempts"], serde_json::json!(1));
+            assert_eq!(failed.len(), 1, "{:?}", *rec);
+            assert_eq!(failed[0].1["attempts"], serde_json::json!(3));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_max_zero_never_fails_and_single_event() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tunnel = Arc::new(Mutex::new(TunnelState {
+                active: true,
+                session_id: 1,
+                child: Some(sh_child("exit 0").unwrap()),
+                ..Default::default()
+            }));
+            let logger = test_logger();
+            let (events, recorded) = recording_events();
+            let launch = TunnelLaunch {
+                host: "h".into(),
+                port: 22,
+                remote: "1:2:3:4".into(),
+                keepalive: 30,
+                delay_secs: 0,
+                max_attempts: 0,
+            };
+            let calls = Arc::new(Mutex::new(0u32));
+            let tunnel_for_spawn = tunnel.clone();
+            let calls_for_spawn = calls.clone();
+            let spawn_fn = move |_l: &TunnelLaunch| {
+                let mut n = calls_for_spawn.lock().unwrap();
+                *n += 1;
+                if *n == 3 {
+                    let mut st = tunnel_for_spawn.lock().unwrap();
+                    st.active = false;
+                    st.session_id = st.session_id.wrapping_add(1);
+                }
+                sh_child("exit 0")
+            };
+            tunnel_supervisor_with(
+                tunnel.clone(),
+                1,
+                spawn_fn,
+                launch,
+                logger,
+                events,
+                Instant::now(),
+                None,
+                Arc::new(Mutex::new(None)),
+                Duration::from_millis(10),
+            )
+            .await;
+            let rec = recorded.lock().unwrap();
+            assert!(rec.iter().all(|(e, _)| e != "tunnel-restart-failed"), "{:?}", *rec);
+            assert_eq!(rec.iter().filter(|(e, _)| e == "tunnel-restarting").count(), 1);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_healthy_session_resets_and_fails_after_three_spawn_errors() {
+        assert_eq!(tunnel_after_session(3, true, Duration::from_secs(120)), (0, false));
+        assert_eq!(tunnel_after_session(2, true, Duration::from_secs(5)), (3, true));
+        assert_eq!(tunnel_after_session(0, false, Duration::ZERO), (1, false));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tunnel = Arc::new(Mutex::new(TunnelState {
+                active: true,
+                session_id: 1,
+                child: Some(sh_child("exit 0").unwrap()),
+                ..Default::default()
+            }));
+            let logger = test_logger();
+            let (events, recorded) = recording_events();
+            let launch = TunnelLaunch {
+                host: "h".into(),
+                port: 22,
+                remote: "1:2:3:4".into(),
+                keepalive: 30,
+                delay_secs: 0,
+                max_attempts: 3,
+            };
+            let spawn_fn = |_l: &TunnelLaunch| Err(std::io::Error::new(std::io::ErrorKind::Other, "spawn fail"));
+            let past = Instant::now() - Duration::from_secs(120);
+            tunnel_supervisor_with(
+                tunnel.clone(),
+                1,
+                spawn_fn,
+                launch,
+                logger,
+                events,
+                past,
+                None,
+                Arc::new(Mutex::new(None)),
+                Duration::from_millis(10),
+            )
+            .await;
+            let st = tunnel.lock().unwrap();
+            assert!(!st.active);
+            let rec = recorded.lock().unwrap();
+            let restarting: Vec<_> = rec.iter().filter(|(e, _)| e == "tunnel-restarting").collect();
+            let failed: Vec<_> = rec.iter().filter(|(e, _)| e == "tunnel-restart-failed").collect();
+            assert_eq!(restarting.len(), 1, "{:?}", *rec);
+            assert_eq!(restarting[0].1["attempts"], serde_json::json!(0));
+            assert_eq!(failed.len(), 1, "{:?}", *rec);
+            assert_eq!(failed[0].1["attempts"], serde_json::json!(3));
+        });
+    }
+
+    #[test]
+    fn script_parity_fixture_launch_preview_and_ssh_args() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/script_parity.json")).unwrap();
+        assert!(fixture["start"].get("api_key").is_none());
+        assert!(fixture["start"].get("basalt_api_key").is_none());
+        assert!(fixture["tunnel"].get("api_key").is_none());
+        let exe = fixture["start"]["exe"].as_str().unwrap();
+        let config_file = fixture["start"]["config_file"].as_str().unwrap();
+        let env_path = fixture["start"]["env_path"].as_str().unwrap();
+
+        let (mut store, base, cfg, sec, logger) = test_store_empty("parity");
+        let events = Events::noop();
+        store
+            .save_form(
+                &serde_json::json!({
+                    "basalt_path": exe,
+                    "basalt_config_file": config_file,
+                    "basalt_env_path": env_path,
+                    "basalt_api_key": "sk-fixture123"
+                }),
+                &logger,
+                &events,
+            )
+            .unwrap();
+        assert!(read_json(&cfg).get("basalt_api_key").is_none());
+        assert_eq!(std::fs::read_to_string(&sec).unwrap(), "sk-fixture123\n");
+        let eff = store.effective_config(&serde_json::json!({}));
+        let lc = launch_config(&eff);
+        assert_eq!(lc.exe, exe);
+        assert!(lc.needs_api_key_file);
+        assert_eq!(lc.api_key.as_deref(), Some("sk-fixture123"));
+        assert_eq!(lc.args.len(), 5);
+        assert_eq!(lc.args[0], "serve");
+        assert_eq!(lc.args[1], "--config");
+        assert_eq!(lc.args[2], config_file);
+        assert_eq!(lc.args[3], "--api-key-file");
+        assert_eq!(lc.args[4], api_key_run_path().unwrap().to_string_lossy());
+        let merged_env = lc.env_path.clone().unwrap().to_string_lossy().into_owned();
+        assert!(merged_env.starts_with(env_path), "{}", merged_env);
+        let pv = preview_basalt_effective(&eff).unwrap();
+        assert_eq!(pv.exe, lc.exe);
+        assert_eq!(pv.args, lc.args);
+        assert!(!pv.redacted);
+        assert!(!pv.display.contains("sk-fixture123"));
+
+        let t = &fixture["tunnel"];
+        let tunnel_cfg = serde_json::json!({"tunnel": {
+            "ssh_host": t["ssh_host"],
+            "ssh_port": t["ssh_port"],
+            "remote_spec": t["remote_spec"],
+            "keepalive_secs": t["keepalive"],
+            "restart_delay_secs": t["restart_delay"]
+        }});
+        let launch = parse_tunnel_launch(&tunnel_cfg).unwrap();
+        assert_eq!(
+            ssh_args(&launch),
+            vec![
+                "-N", "-T", "-p", "2222", "-o", "BatchMode=yes", "-o",
+                "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3", "-o",
+                "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new",
+                "-R", "172.19.0.1:8090:127.0.0.1:8080", "root@167.99.134.201"
+            ]
+        );
+        remove_dir(&base);
+    }
+
+    #[test]
+    fn migration_strips_empty_field_and_corrupted_save_uses_empty_base() {
+        let (store, base, cfg, _sec, _logger) =
+            test_store_with_config("migrate-empty-field", &serde_json::json!({"basalt_api_key": "", "basalt_path": "/x"}));
+        assert!(store.migration_error().is_none());
+        assert!(!store.has_api_key());
+        assert!(read_json(&cfg).get("basalt_api_key").is_none());
+        assert_eq!(read_json(&cfg)["basalt_path"], serde_json::json!("/x"));
+        remove_dir(&base);
+
+        let (mut store, base, cfg, _sec, logger) = test_store_with_config(
+            "corrupt-after-load",
+            &serde_json::json!({"basalt_path": "/old"}),
+        );
+        std::fs::write(&cfg, b"{broken").unwrap();
+        let (events, recorded) = recording_events();
+        store
+            .save_form(&serde_json::json!({"other": 1}), &logger, &events)
+            .unwrap();
+        let disk = read_json(&cfg);
+        assert_eq!(disk["other"], serde_json::json!(1));
+        assert!(disk.get("basalt_path").is_none(), "corrupted disk restarts from empty base");
+        assert_eq!(recorded.lock().unwrap().iter().filter(|(e, _)| e == "config-corrupted").count(), 1);
+        remove_dir(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_state_json_lifecycle_and_serialization() {
+        let mut st = TunnelState::default();
+        let j = tunnel_state_json(&mut st);
+        assert_eq!(j["state"], "stopped");
+        assert_eq!(j["attempts"], 0);
+        assert_eq!(j["uptime_secs"], 0);
+        assert_eq!(j["delay_secs"], 0);
+        assert!(j["pid"].is_null());
+        assert!(j["next_retry_in_secs"].is_null());
+        assert!(j["last_error"].is_null());
+
+        st.starting = true;
+        st.active = true;
+        st.child = Some(fake_child("exit 0"));
+        let j = tunnel_state_json(&mut st);
+        assert_eq!(j["state"], "starting");
+        assert!(j["pid"].as_u64().is_some());
+        if let Some(c) = st.child.take() {
+            let _ = reap_fake(c);
+        }
+
+        st.starting = false;
+        st.active = true;
+        st.started_at = Some(Instant::now());
+        st.child = Some(fake_child("sleep 5"));
+        st.launch = Some(TunnelLaunch {
+            host: "h".into(),
+            port: 22,
+            remote: "1:2:3:4".into(),
+            keepalive: 30,
+            delay_secs: 10,
+            max_attempts: 3,
+        });
+        let j = tunnel_state_json(&mut st);
+        assert_eq!(j["state"], "running");
+        assert!(j["pid"].as_u64().is_some());
+        assert_eq!(j["delay_secs"], 10);
+        assert!(j["next_retry_in_secs"].is_null());
+        if let Some(mut c) = st.child.take() {
+            let _ = c.start_kill();
+            let _ = c.try_wait();
+        }
+
+        st.started_at = None;
+        st.attempts = 2;
+        st.last_error = Some("connection refused".into());
+        st.next_retry_at = Some(Instant::now() + Duration::from_millis(1500));
+        let j = tunnel_state_json(&mut st);
+        assert_eq!(j["state"], "restarting");
+        assert_eq!(j["attempts"], 2);
+        assert_eq!(j["last_error"], "connection refused");
+        assert_eq!(j["next_retry_in_secs"], 2);
+        for key in ["state", "pid", "uptime_secs", "attempts", "delay_secs", "next_retry_in_secs", "last_error"] {
+            assert!(j.get(key).is_some(), "missing {}", key);
+        }
+
+        st.active = false;
+        st.failed = true;
+        st.attempts = 3;
+        st.next_retry_at = None;
+        let j = tunnel_state_json(&mut st);
+        assert_eq!(j["state"], "failed");
+        assert_eq!(j["attempts"], 3);
+        assert!(j["next_retry_in_secs"].is_null());
+        assert_eq!(tunnel_status_of(&mut st), "failed");
+
+        st.active = true;
+        let (_, was_active) = take_tunnel_for_stop(&mut st);
+        assert!(was_active);
+        let j = tunnel_state_json(&mut st);
+        assert_eq!(j["state"], "stopped");
+        assert_eq!(j["attempts"], 0);
+        assert!(j["last_error"].is_null());
+        assert!(!st.failed);
+    }
+
+    #[test]
+    fn build_server_info_state_combinations() {
+        let running = build_server_info(
+            true, true, Some(42), 7, "http://127.0.0.1:1".into(),
+            Some("m1".into()), Some("err".into()),
+        );
+        assert_eq!(running["state"], "running");
+        assert_eq!(running["spawned"], true);
+        assert_eq!(running["external"], false);
+        assert_eq!(running["health_ok"], true);
+        assert_eq!(running["pid"], 42);
+        assert_eq!(running["uptime_secs"], 7);
+        assert_eq!(running["url"], "http://127.0.0.1:1");
+        assert_eq!(running["selected_model"], "m1");
+        assert_eq!(running["logs_available"], true);
+        assert_eq!(running["last_error"], "err");
+
+        let external = build_server_info(false, true, None, 0, "u".into(), None, None);
+        assert_eq!(external["state"], "external");
+        assert_eq!(external["external"], true);
+        assert_eq!(external["logs_available"], false);
+        assert!(external["pid"].is_null());
+        assert!(external["selected_model"].is_null());
+
+        let offline = build_server_info(true, false, Some(9), 3, "u".into(), None, Some("down".into()));
+        assert_eq!(offline["state"], "offline");
+        assert_eq!(offline["external"], false);
+        assert_eq!(offline["logs_available"], true);
+        assert_eq!(offline["last_error"], "down");
+
+        let stopped = build_server_info(false, false, None, 0, "u".into(), None, None);
+        assert_eq!(stopped["state"], "stopped");
+        assert_eq!(stopped["spawned"], false);
+        assert_eq!(stopped["external"], false);
+        assert_eq!(stopped["health_ok"], false);
+        for key in [
+            "state", "spawned", "external", "health_ok", "pid", "uptime_secs",
+            "url", "selected_model", "logs_available", "last_error",
+        ] {
+            assert!(stopped.get(key).is_some(), "missing {}", key);
+        }
+    }
+
+    #[test]
+    fn hide_console_window_helper_accepts_both_command_types() {
+        let mut tokio_cmd = Command::new("ssh");
+        hide_console_window(&mut tokio_cmd);
+        let mut std_cmd = std::process::Command::new("ssh");
+        hide_console_window(&mut std_cmd);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_logs_exit_and_restored_once() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tunnel = Arc::new(Mutex::new(TunnelState {
+                active: true,
+                session_id: 1,
+                child: Some(sh_child("exit 0").unwrap()),
+                ..Default::default()
+            }));
+            let logger = test_logger();
+            let launch = TunnelLaunch {
+                host: "h".into(),
+                port: 22,
+                remote: "1:2:3:4".into(),
+                keepalive: 30,
+                delay_secs: 0,
+                max_attempts: 0,
+            };
+            let tunnel_task = tunnel.clone();
+            let handle = tokio::spawn(tunnel_supervisor_with(
+                tunnel.clone(),
+                1,
+                sh_spawn("sleep 5"),
+                launch,
+                logger.clone(),
+                Events::noop(),
+                Instant::now(),
+                None,
+                Arc::new(Mutex::new(None)),
+                Duration::from_millis(10),
+            ));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            {
+                let mut st = tunnel_task.lock().unwrap();
+                st.active = false;
+                if let Some(mut c) = st.child.take() {
+                    let _ = c.start_kill();
+                    let _ = c.try_wait();
+                }
+            }
+            handle.await.unwrap();
+            let lines = logger.logs.lock().unwrap().since(None);
+            let app_lines: Vec<_> = lines.iter().filter(|l| l.source == "app").collect();
+            let exit_count = app_lines.iter().filter(|l| l.text == "Туннель: соединение потеряно").count();
+            let restored: Vec<_> = app_lines.iter().filter(|l| l.text.starts_with("Туннель восстановлен (PID ")).collect();
+            assert_eq!(exit_count, 1, "{:?}", app_lines);
+            assert_eq!(restored.len(), 1, "{:?}", app_lines);
+            assert!(restored[0].text.contains("PID "));
+            assert_eq!(app_lines.len(), 2, "no duplicate lines while sleeping: {:?}", app_lines);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_failed_and_spawn_error_logs_redacted() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tunnel = Arc::new(Mutex::new(TunnelState {
+                active: true,
+                session_id: 1,
+                child: Some(sh_child("exit 0").unwrap()),
+                ..Default::default()
+            }));
+            let logger = test_logger();
+            logger.set_secrets(vec!["sk-secret123".into()]);
+            let launch = TunnelLaunch {
+                host: "h".into(),
+                port: 22,
+                remote: "1:2:3:4".into(),
+                keepalive: 30,
+                delay_secs: 0,
+                max_attempts: 3,
+            };
+            let spawn_fn = |_l: &TunnelLaunch| {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "spawn fail sk-secret123"))
+            };
+            tunnel_supervisor_with(
+                tunnel.clone(),
+                1,
+                spawn_fn,
+                launch,
+                logger.clone(),
+                Events::noop(),
+                Instant::now(),
+                None,
+                Arc::new(Mutex::new(None)),
+                Duration::from_millis(10),
+            )
+            .await;
+            let st = tunnel.lock().unwrap();
+            assert!(!st.active);
+            assert!(st.failed);
+            assert_eq!(st.attempts, 3);
+            assert!(st.next_retry_at.is_none());
+            let last = st.last_error.clone().unwrap();
+            assert!(last.contains("Туннель: попытки исчерпаны (3)"), "{}", last);
+            assert!(!last.contains("sk-secret123"), "{}", last);
+            drop(st);
+            let lines = logger.logs.lock().unwrap().since(None);
+            let app_lines: Vec<_> = lines.iter().filter(|l| l.source == "app").collect();
+            assert_eq!(app_lines.iter().filter(|l| l.text == "Туннель: соединение потеряно").count(), 1);
+            assert_eq!(app_lines.iter().filter(|l| l.text == "Туннель: попытки исчерпаны (3)").count(), 1);
+            let spawn_errors: Vec<_> = app_lines
+                .iter()
+                .filter(|l| l.text.starts_with("Туннель: ошибка запуска ssh:"))
+                .collect();
+            assert_eq!(spawn_errors.iter().map(|l| l.count).sum::<u64>(), 2);
+            assert_eq!(spawn_errors.len(), 1, "identical lines aggregate");
+            assert!(app_lines.iter().all(|l| !l.text.contains("sk-secret123")));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_start_logs_started_and_early_exit_saves_last_error() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tunnel = Arc::new(Mutex::new(TunnelState::default()));
+            let logs = Arc::new(Mutex::new(LogBuffer::new()));
+            let secrets = Arc::new(RwLock::new(Vec::new()));
+            let res = start_tunnel_with(
+                tunnel.clone(), logs.clone(), secrets.clone(),
+                tunnel_config_for_test(), sh_spawn("sleep 5"),
+                Duration::from_millis(60), Events::noop(),
+            ).await.unwrap();
+            assert!(res.contains("Туннель запущен (PID "), "{}", res);
+            let lines = logs.lock().unwrap().since(None);
+            assert_eq!(lines.iter().filter(|l| l.source == "app" && l.text.starts_with("Туннель запущен (PID ")).count(), 1);
+            {
+                let (child, _) = take_tunnel_for_stop(&mut tunnel.lock().unwrap());
+                if let Some(mut c) = child { let _ = c.kill().await; }
+            }
+
+            let tunnel2 = Arc::new(Mutex::new(TunnelState::default()));
+            let logs2 = Arc::new(Mutex::new(LogBuffer::new()));
+            let secrets2 = Arc::new(RwLock::new(vec![]));
+            let err = start_tunnel_with(
+                tunnel2.clone(), logs2.clone(), secrets2,
+                tunnel_config_for_test(), sh_spawn("echo boom >&2; exit 1"),
+                TUNNEL_START_PROBE, Events::noop(),
+            ).await.unwrap_err();
+            assert!(err.contains("boom"), "{}", err);
+            let j = tunnel_state_json(&mut tunnel2.lock().unwrap());
+            assert_eq!(j["state"], "stopped");
+            assert!(j["last_error"].as_str().unwrap().contains("boom"));
+            assert!(j["next_retry_in_secs"].is_null());
+        });
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_break_keeps_stderr_tail_and_uptime_follows_child() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tunnel = Arc::new(Mutex::new(TunnelState {
+                active: true,
+                session_id: 1,
+                child: Some(sh_child("echo boom >&2; exit 0").unwrap()),
+                started_at: Some(Instant::now() - Duration::from_secs(5)),
+                ..Default::default()
+            }));
+            let logger = test_logger();
+            let launch = TunnelLaunch {
+                host: "h".into(),
+                port: 22,
+                remote: "1:2:3:4".into(),
+                keepalive: 30,
+                delay_secs: 0,
+                max_attempts: 0,
+            };
+            let tunnel_task = tunnel.clone();
+            let handle = tokio::spawn(tunnel_supervisor_with(
+                tunnel.clone(),
+                1,
+                sh_spawn("sleep 5"),
+                launch,
+                logger,
+                Events::noop(),
+                Instant::now(),
+                None,
+                Arc::new(Mutex::new(Some("boom".to_string()))),
+                Duration::from_millis(10),
+            ));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let j = {
+                let mut st = tunnel_task.lock().unwrap();
+                assert!(st.child.is_some(), "respawned");
+                tunnel_state_json(&mut st)
+            };
+            assert_eq!(j["state"], "running");
+            assert!(j["pid"].as_u64().is_some());
+            assert_eq!(j["uptime_secs"], 0, "uptime belongs to the respawned child");
+            let last = j["last_error"].as_str().unwrap_or("");
+            assert!(last.contains("boom"), "{}", last);
+            {
+                let mut st = tunnel_task.lock().unwrap();
+                st.active = false;
+                if let Some(mut c) = st.child.take() {
+                    let _ = c.start_kill();
+                    let _ = c.try_wait();
+                }
+            }
+            handle.await.unwrap();
+        });
+    }
+
+
+    #[test]
+    fn tunnel_status_failed_state_and_precedence() {
+        let mut state = TunnelState {
+            active: true,
+            failed: true,
+            child: None,
+            ..Default::default()
+        };
+        assert_eq!(tunnel_status_of(&mut state), "failed");
+        assert_eq!(tunnel_status_line(true, true, false, true, 5), "failed");
+        assert_eq!(tunnel_status_line(false, false, false, true, 0), "failed");
+        assert_eq!(tunnel_status_line(false, true, true, true, 0), "starting");
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_break_joins_initial_stderr_drain_before_reading_tail() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let logger = test_logger();
+            let mut child = sh_child("sleep 0.15; echo boom >&2; exit 0").unwrap();
+            let drain = spawn_log_drain_handles(&mut child, logger.clone(), "ssh");
+            let tunnel = Arc::new(Mutex::new(TunnelState {
+                active: true,
+                session_id: 1,
+                child: Some(child),
+                ..Default::default()
+            }));
+            let launch = TunnelLaunch {
+                host: "h".into(),
+                port: 22,
+                remote: "1:2:3:4".into(),
+                keepalive: 30,
+                delay_secs: 0,
+                max_attempts: 0,
+            };
+            let tunnel_task = tunnel.clone();
+            let handle = tokio::spawn(tunnel_supervisor_with(
+                tunnel.clone(),
+                1,
+                sh_spawn("sleep 5"),
+                launch,
+                logger,
+                Events::noop(),
+                Instant::now(),
+                drain.stderr,
+                drain.last_stderr,
+                Duration::from_millis(10),
+            ));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                {
+                    let st = tunnel_task.lock().unwrap();
+                    if st.last_error.as_deref().is_some_and(|e| e.contains("boom")) {
+                        break;
+                    }
+                }
+                assert!(Instant::now() < deadline, "stderr tail was not recorded");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            {
+                let mut st = tunnel_task.lock().unwrap();
+                st.active = false;
+                if let Some(mut c) = st.child.take() {
+                    let _ = c.start_kill();
+                    let _ = c.try_wait();
+                }
+            }
+            handle.await.unwrap();
+        });
+    }
+
 }

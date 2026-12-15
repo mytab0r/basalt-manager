@@ -1,6 +1,6 @@
 # Basalt Manager
 
-Desktop приложение (Tauri v2) для управления Basalt сервером: запуск/остановка, health-check, авто-перезапуск при падении, universal reverse SSH туннель, браузер моделей HuggingFace и auto-updater. Версия: 0.2.7.
+Desktop приложение (Tauri v2) для управления Basalt сервером: запуск/остановка, health-check, авто-перезапуск при падении, universal reverse SSH туннель, браузер моделей HuggingFace и auto-updater. Версия: 0.2.8.
 
 ## Возможности
 
@@ -9,10 +9,12 @@ Desktop приложение (Tauri v2) для управления Basalt се�
 - **Reverse SSH tunnel**: universal (`ssh -N -T -R <remote_spec>`), настраивается через UI, не привязан к конкретному remote-сервису (9Router и т.п. — лишь примеры remote spec)
 - **Model Management**: поиск и grouped-браузер `.basalt`-моделей через HuggingFace API (тег `basalt`, `filter=basalt`), скачивание явного файла с прогрессом, выбор локальной модели. Старые `.gguf` игнорируются, UI показывает об этом примечание
 - **Auto-updater**: `tauri-plugin-updater`, проверяет `latest.json` в GitHub releases, установка по кнопке
-- **Settings UI**: `basalt_path`, `basalt_config_dir`, `basalt_config_file`, `basalt_api_key`, `basalt_env_path`, `basalt_url`, параметры туннеля, выбор хоста из `~/.ssh/config`
-- **Логи процессов**: панель на вкладке Server, ring buffer 2000 строк stdout+stderr обоих процессов, redaction API-ключа, polling 1с
+- **Settings UI**: 5 под-вкладок (Запуск / Туннель / Конфиг Basalt / Модели / Дополнительно); API-ключ write-only хранится в `<config_dir>/basalt-manager/secrets/api_key` (не в `config.json`), миграция из старого конфига и ручного `--api-key` в extra args
+- **Логи процессов**: ящик логов с любой вкладки, live-poll 1с, ring buffer 2000 уникальных строк stdout+stderr Basalt/SSH/приложения, redaction секретов, повторяющиеся строки сворачиваются в `(повтор x N)`
+- **Детальные статусы**: Basalt (онлайн/внешний/не отвечает/остановлен, PID, uptime, URL, модель) и туннель (подключение/запущен/перезапуск через N с с попыткой X/ошибка/last_error/остановлен); poll 1с в переходных состояниях, 3с иначе
+- **Windows**: дочерние процессы (Basalt, ssh, служебные) запускаются без консольного окна (`CREATE_NO_WINDOW`)
 - **System Tray**: иконки статуса (running/stopped/restarting), hide-to-tray
-- **UI**: табы Сервер / Модели / Настройки, polling статуса каждые 3с
+- **UI**: табы Сервер / Модели / Настройки, компактная тема
 
 ## Конфигурация
 
@@ -23,7 +25,7 @@ Desktop приложение (Tauri v2) для управления Basalt се�
 | `basalt_path` | string | `basalt-server` | Путь/имя исполняемого файла Basalt |
 | `basalt_config_dir` | string | (none) | Рабочая директория процесса Basalt |
 | `basalt_config_file` | string | (none) | Явный путь к `basalt_config.json`; побеждает ручной `--config` в extra args и default `<basalt_config_dir>/basalt_config.json` |
-| `basalt_api_key` | string | (none) | API-ключ; при непустом значении Basalt запускается с `--api-key-file <config_dir>/basalt-manager/run/api-key.<pid>` (ключ не виден в process list); ручные `--api-key*` аргументы в extra args игнорируются |
+| `basalt_api_key` | string | (none) | Не хранится в `config.json`: write-only поле UI, значение в `<config_dir>/basalt-manager/secrets/api_key` (0600/0700). При непустом значении Basalt запускается с `--api-key-file <config_dir>/basalt-manager/run/api-key.<pid>` (ключ не виден в process list); ручные `--api-key*` аргументы в extra args отклоняются/мигрируются |
 | `basalt_env_path` | string | (none) | PATH-префикс для запуска: разделённые части склеиваются с системным PATH (разделитель ОС: `;` Windows, `:` иначе) |
 | `basalt_url` | string | `http://127.0.0.1:8080/health` | URL health check |
 | `selected_model` | string | (none) | Выбранная локальная модель |
@@ -50,7 +52,9 @@ Desktop приложение (Tauri v2) для управления Basalt се�
 
 `check_update` использует `tauri-plugin-updater`: endpoint — `https://github.com/mytab0r/basalt-manager/releases/latest/download/latest.json`, подпись проверяется pubkey из `tauri.conf.json`. Если есть обновление — скачивает и устанавливает, затем перезапускает приложение. `createUpdaterArtifacts: true` в `tauri.conf.json`, так что release workflow генерирует updater-артефакты.
 
-## Tauri команды (24)
+## Tauri команды (26)
+
+Для UI также доступны `get_server_info` (JSON-состояние Basalt) и `get_tunnel_state` (JSON-состояние туннеля); строковые `get_basalt_status`/`get_tunnel_status` сохранены для совместимости.
 
 ### Process Management
 - `start_basalt(config)` — запустить Basalt из переданного объекта настроек (тот же, что у `preview_basalt_launch`); использует `basalt_path`, `basalt_config_dir`, `basalt_extra_args`; авто-перезапуск при падении с exponential backoff (1с → 60с, до 10 попыток)

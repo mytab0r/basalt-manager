@@ -30,12 +30,12 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
           id={id || inputId}
           type={type}
           className={cn(
-            "flex-1 min-w-0 rounded-md border bg-card px-3 py-2 text-sm text-ink placeholder:text-muted",
+            "flex-1 min-w-0 rounded-md border bg-card h-control-md px-3 text-sm text-ink placeholder:text-muted",
             "focus:outline-none focus:ring-2 focus:ring-accent focus:ring-offset-2 focus:ring-offset-page",
             "disabled:pointer-events-none disabled:opacity-50 disabled:bg-sunken",
             "transition-colors duration-fast",
             error && "border-error focus:ring-error",
-            !error && "border-edge hover:border-strong",
+            !error && "border-strong hover:border-ink",
             className,
           )}
           aria-invalid={error ? "true" : "false"}

@@ -1,0 +1,14 @@
+{
+  "start": {
+    "exe": "basalt.exe",
+    "config_file": "D:\\Claude\\basalt\\basalt_config.json",
+    "env_path": "<root>\\.venv\\Lib\\site-packages\\nvidia\\cu13\\bin\\x86_64"
+  },
+  "tunnel": {
+    "ssh_host": "root@167.99.134.201",
+    "ssh_port": 2222,
+    "remote_spec": "172.19.0.1:8090:127.0.0.1:8080",
+    "keepalive": 30,
+    "restart_delay": 10
+  }
+}
