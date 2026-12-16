@@ -277,7 +277,8 @@ export function deriveServerUi(info: ServerInfo): ServerUiState {
     online: running && info.health_ok,
     external,
     processPresent,
-    canStop: info.spawned && !external,
+    // A spawned process can always be stopped, even if health is already down (crash loop).
+    canStop: info.spawned,
     canStart: !processPresent,
     logsHint,
     logsAvailable: info.logs_available,

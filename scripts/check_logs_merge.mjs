@@ -9,6 +9,7 @@ import {
 const line = (id, seq, extra = {}) => ({
   id,
   seq,
+  timestamp: 0,
   source: "ssh",
   stream: "stderr",
   text: `line ${id}`,
@@ -48,19 +49,20 @@ assert.deepEqual(cap.map((l) => l.id), [2, 1]);
 assert.equal(maxLogSeq([]), null);
 assert.equal(maxLogSeq([line(1, 4), line(2, 9), line(3, 2)]), 9);
 
-// Format + copy use the same visible format with readable source labels.
-assert.equal(formatLogLine(line(1, 1)), "[SSH/stderr] line 1");
-assert.equal(
-  formatLogLine(line(1, 1, { source: "basalt", stream: "stdout", text: "serve up" })),
-  "[Basalt/stdout] serve up",
+// Format + copy use the same visible format with readable source labels and a leading [HH:MM:SS].
+const ts = Date.UTC(2026, 11, 16, 3, 4, 5);
+assert.match(formatLogLine(line(1, 1, { timestamp: ts })), /^\[\d{2}:\d{2}:\d{2}\] \[SSH\/stderr\] line 1$/);
+assert.match(
+  formatLogLine(line(1, 1, { timestamp: ts, source: "basalt", stream: "stdout", text: "serve up" })),
+  /^\[\d{2}:\d{2}:\d{2}\] \[Basalt\/stdout\] serve up$/,
 );
-assert.equal(
-  formatLogLine(line(1, 1, { source: "app", stream: "stdout", text: "app up", count: 4 })),
-  "[Приложение/stdout] app up (повтор x 4)",
+assert.match(
+  formatLogLine(line(1, 1, { timestamp: ts, source: "app", stream: "stdout", text: "app up", count: 4 })),
+  /^\[\d{2}:\d{2}:\d{2}\] \[Приложение\/stdout\] app up \(повтор x 4\)$/,
 );
-assert.equal(
+assert.match(
   formatLogsForCopy([line(1, 1), line(2, 2, { count: 2, text: "repeat" })]),
-  "[SSH/stderr] line 1\n[SSH/stderr] repeat (повтор x 2)",
+  /^\[\d{2}:\d{2}:\d{2}\] \[SSH\/stderr\] line 1\n\[\d{2}:\d{2}:\d{2}\] \[SSH\/stderr\] repeat \(повтор x 2\)$/,
 );
 
 console.log("logs merge OK");

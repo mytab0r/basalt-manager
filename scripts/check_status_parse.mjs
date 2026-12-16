@@ -202,6 +202,10 @@ assert.equal(stoppedServerUi.logsHint, null);
 const offlineServerUi = deriveServerUi({ ...DEFAULT_SERVER_INFO, state: "offline" });
 assert.equal(offlineServerUi.logsHint, null);
 
+// A spawned process stays stoppable while it is crash-looping (health down / offline).
+const crashedServerUi = deriveServerUi({ ...runningServer, health_ok: false, state: "offline" });
+assert.equal(crashedServerUi.canStop, true);
+
 // Health mapping for the deduped offline toast.
 assert.equal(serverHealth(runningServer), "online");
 assert.equal(serverHealth({ ...runningServer, health_ok: false }), "offline");

@@ -303,6 +303,7 @@ const LOG_CAP: usize = 2000;
 pub struct LogLine {
     pub id: u64,
     pub seq: u64,
+    pub timestamp: u64,
     pub source: String,
     pub stream: String,
     pub text: String,
@@ -320,6 +321,11 @@ impl LogBuffer {
     }
 
     fn push(&mut self, source: &str, stream: &str, text: String) {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
         if let Some(tail) = self.lines.back_mut() {
             if tail.source == source && tail.stream == stream && tail.text == text {
                 tail.count += 1;
@@ -333,6 +339,7 @@ impl LogBuffer {
         self.lines.push_back(LogLine {
             id: seq,
             seq,
+            timestamp,
             source: source.to_string(),
             stream: stream.to_string(),
             text,
@@ -1058,8 +1065,13 @@ async fn tunnel_supervisor_with<F>(
     // Set on every successful spawn; only a long enough session resets the
     // failure streak (the spawn itself succeeds on an unreachable host).
     let mut spawned_at = Some(spawn_instant);
+    // "Туннель восстановлен" is only meaningful after a "потеряно": a restart
+    // of a session that never stabilized is not a restoration.
+    let mut lost_seen = false;
     loop {
         // Wait for the current child to exit (or for Stop to be requested).
+        // Sleep before the first check: a child that dies at once (port
+        // conflict) must still be adopted once so its drain is joined.
         loop {
             tokio::time::sleep(poll).await;
             let mut guard = tunnel_clone.lock().unwrap();
@@ -1075,32 +1087,43 @@ async fn tunnel_supervisor_with<F>(
                 break;
             }
         }
-        logger.app("stderr", "Туннель: соединение потеряно");
-        // The first session's drain task came from start_tunnel_with; joining it
-        // before the read is what makes the stderr tail deterministic.
-        if let Some(h) = stderr_handle.take().or(initial_stderr_handle.take()) {
-            let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+        let session = spawned_at.map(|t| t.elapsed()).unwrap_or_default();
+        // A drop shorter than a healthy session is a failed launch, not a lost
+        // connection: it restarts silently, without the "потеряно" line.
+        let stable = session >= TUNNEL_HEALTHY_SESSION;
+        {
+            let mut guard = tunnel_clone.lock().unwrap();
+            if !tunnel_session_valid(&guard, my_session) {
+                continue;
+            }
+            let (f, streak) = tunnel_after_session(failures, in_streak, session);
+            failures = f;
+            in_streak = streak;
+            guard.attempts = failures;
+            if stable {
+                guard.next_retry_at = None;
+                guard.last_error = None;
+                guard.failed = false;
+            }
         }
+        // The crash reason (ssh stderr tail) is kept for every failed session;
+        // only the "потеряно" line waits for a session that proved stable.
         let stderr_tail = last_stderr.lock().unwrap().clone()
             .filter(|t| !t.trim().is_empty());
         *last_stderr.lock().unwrap() = None;
-
-        let session = spawned_at.map(|t| t.elapsed()).unwrap_or_default();
-        let healthy = session >= TUNNEL_HEALTHY_SESSION;
-        let (new_failures, new_streak) = tunnel_after_session(failures, in_streak, session);
-        failures = new_failures;
-        in_streak = new_streak;
-        {
+        if stable {
+            lost_seen = true;
+            logger.app("stderr", "Туннель: соединение потеряно");
+            // The first session's drain task came from start_tunnel_with;
+            // joining it before the read makes the stderr tail deterministic.
+            if let Some(h) = stderr_handle.take().or(initial_stderr_handle.take()) {
+                let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+            }
+        }
+        if let Some(tail) = stderr_tail {
             let mut guard = tunnel_clone.lock().unwrap();
             if tunnel_session_valid(&guard, my_session) {
-                guard.attempts = failures;
-                if healthy {
-                    guard.next_retry_at = None;
-                    guard.last_error = None;
-                    guard.failed = false;
-                } else if let Some(tail) = stderr_tail {
-                    guard.last_error = Some(tail);
-                }
+                guard.last_error = Some(tail);
             }
         }
 
@@ -1185,10 +1208,12 @@ async fn tunnel_supervisor_with<F>(
                             guard.failed = false;
                             guard.attempts = failures;
                             drop(guard);
-                            logger.app(
-                                "stderr",
-                                format!("Туннель восстановлен (PID {})", pid.unwrap_or(0)),
-                            );
+                            if lost_seen {
+                                logger.app(
+                                    "stderr",
+                                    format!("Туннель восстановлен (PID {})", pid.unwrap_or(0)),
+                                );
+                            }
                             break; // back to polling
                         }
                         Err(mut c) => {
@@ -1205,7 +1230,6 @@ async fn tunnel_supervisor_with<F>(
                     let mut guard = tunnel_clone.lock().unwrap();
                     if tunnel_session_valid(&guard, my_session) {
                         guard.attempts = failures;
-                        guard.last_error = Some(redact_text(&logger, &msg));
                     }
                 }
             }
@@ -7504,6 +7528,67 @@ Host other
 
     #[cfg(unix)]
     #[test]
+    fn tunnel_supervisor_short_drop_is_quiet_and_recovers_silently() {
+        // ssh children that die at once (port conflict shape); the supervisor
+        // exhausts them, then Stop ends the session.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let tunnel = Arc::new(Mutex::new(TunnelState {
+                active: true,
+                session_id: 1,
+                child: Some(sh_child("exit 0").unwrap()),
+                ..Default::default()
+            }));
+            let logger = test_logger();
+            let calls = Arc::new(Mutex::new(0u32));
+            let calls_for_spawn = calls.clone();
+            let tunnel_for_stop = tunnel.clone();
+            let spawn_fn = move |_l: &TunnelLaunch| {
+                let n = *calls_for_spawn.lock().unwrap();
+                // Stop from inside the second spawn: the first short drop must
+                // have been silent, and the third spawn must never happen.
+                if n == 1 {
+                    let mut st = tunnel_for_stop.lock().unwrap();
+                    st.active = false;
+                    st.session_id += 1;
+                }
+                *calls_for_spawn.lock().unwrap() += 1;
+                sh_child("exit 0")
+            };
+            tunnel_supervisor_with(
+                tunnel.clone(),
+                1,
+                spawn_fn,
+                TunnelLaunch {
+                    host: "h".into(),
+                    port: 22,
+                    remote: "1:2:3:4".into(),
+                    keepalive: 30,
+                    delay_secs: 0,
+                    max_attempts: 0,
+                },
+                logger.clone(),
+                Events::noop(),
+                Instant::now(),
+                None,
+                Arc::new(Mutex::new(None)),
+                Duration::from_millis(10),
+            )
+            .await;
+            let st = tunnel.lock().unwrap();
+            assert_eq!(*calls.lock().unwrap(), 2);
+            assert_eq!(st.attempts, 2);
+            assert!(st.last_error.is_none(), "{:?}", st.last_error);
+            drop(st);
+            let lines = logger.logs.lock().unwrap().since(None);
+            let app_lines: Vec<_> = lines.iter().filter(|l| l.source == "app").collect();
+            assert_eq!(app_lines.iter().filter(|l| l.text == "Туннель: соединение потеряно").count(), 0, "{:?}", app_lines);
+            assert_eq!(app_lines.iter().filter(|l| l.text.starts_with("Туннель восстановлен")).count(), 0, "{:?}", app_lines);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn tunnel_supervisor_logs_exit_and_restored_once() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
@@ -7547,12 +7632,12 @@ Host other
             handle.await.unwrap();
             let lines = logger.logs.lock().unwrap().since(None);
             let app_lines: Vec<_> = lines.iter().filter(|l| l.source == "app").collect();
+            // The first session is neither a loss (too short) nor a "restored" (nothing failed before).
             let exit_count = app_lines.iter().filter(|l| l.text == "Туннель: соединение потеряно").count();
             let restored: Vec<_> = app_lines.iter().filter(|l| l.text.starts_with("Туннель восстановлен (PID ")).collect();
-            assert_eq!(exit_count, 1, "{:?}", app_lines);
-            assert_eq!(restored.len(), 1, "{:?}", app_lines);
-            assert!(restored[0].text.contains("PID "));
-            assert_eq!(app_lines.len(), 2, "no duplicate lines while sleeping: {:?}", app_lines);
+            assert_eq!(exit_count, 0, "{:?}", app_lines);
+            assert_eq!(restored.len(), 0, "{:?}", app_lines);
+            assert_eq!(app_lines.len(), 0, "no duplicate lines while sleeping: {:?}", app_lines);
         });
     }
 
@@ -7604,7 +7689,7 @@ Host other
             drop(st);
             let lines = logger.logs.lock().unwrap().since(None);
             let app_lines: Vec<_> = lines.iter().filter(|l| l.source == "app").collect();
-            assert_eq!(app_lines.iter().filter(|l| l.text == "Туннель: соединение потеряно").count(), 1);
+            assert_eq!(app_lines.iter().filter(|l| l.text == "Туннель: соединение потеряно").count(), 0);
             assert_eq!(app_lines.iter().filter(|l| l.text == "Туннель: попытки исчерпаны (3)").count(), 1);
             let spawn_errors: Vec<_> = app_lines
                 .iter()
@@ -7750,6 +7835,7 @@ Host other
                 max_attempts: 0,
             };
             let tunnel_task = tunnel.clone();
+            // A session older than the healthy threshold so its drop counts as a loss.
             let handle = tokio::spawn(tunnel_supervisor_with(
                 tunnel.clone(),
                 1,
@@ -7757,7 +7843,7 @@ Host other
                 launch,
                 logger,
                 Events::noop(),
-                Instant::now(),
+                Instant::now() - Duration::from_secs(120),
                 drain.stderr,
                 drain.last_stderr,
                 Duration::from_millis(10),

@@ -427,7 +427,8 @@ function App() {
   const [configText, setConfigText] = useState<Record<string, string>>({});
   const [configLeafErrors, setConfigLeafErrors] = useState<Record<string, string>>({});
   const [secretsShown, setSecretsShown] = useState<Record<string, boolean>>({});
-  const [configShowAll, setConfigShowAll] = useState(false);
+  // Every schema key is visible by default: the editor is the docs.
+  const [configShowAll, setConfigShowAll] = useState(true);
   const [configSearch, setConfigSearch] = useState("");
   const configLoadedPathRef = useRef("");
   const configLoadedRequestRef = useRef("");
@@ -635,6 +636,7 @@ function App() {
 
   // Preview is computed by the backend from the same settings object Start uses.
   useEffect(() => {
+    if (!settingsLoaded) return;
     const seq = ++previewSeq.current;
     setPreviewPending(true);
     setPreviewError(null);
@@ -657,11 +659,8 @@ function App() {
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    settings.basalt_path,
-    settings.basalt_config_dir,
-    settings.basalt_config_file,
-    settings.basalt_env_path,
-    settings.basalt_extra_args,
+    settings,
+    settingsLoaded,
     apiKeyInput,
   ]);
 
@@ -774,7 +773,7 @@ function App() {
       setConfigLeafErrors({});
       setConfigDirty(false);
       setSecretsShown({});
-      setConfigShowAll(false);
+      setConfigShowAll(true);
       setConfigSearch("");
     } catch (error) {
       if (seq !== configLoadSeqRef.current) return;
@@ -2723,7 +2722,7 @@ function App() {
                         <div className="flex flex-col gap-1">
                           <div className="flex items-center gap-1">
                             <span className="text-sm text-muted">PATH-префикс для запуска (basalt_env_path)</span>
-                            <Tooltip content="Каталоги добавляются в начало PATH при запуске и перезапуске. Несколько путей разделяйте разделителем ОС.">
+                            <Tooltip content="Каталоги добавляются в начало PATH при запуске и перезапуске. Несколько путей разделяйте разделителем ОС. Сюда каталог nvidia cu13 (cublasLt64_13.dll и прочие DLL): скрипт владельца его подставляет, без него basalt.exe падает при старте.">
                               <Button variant="ghost" size="icon" aria-label="Подсказка: PATH-префикс" className="h-6 w-6">
                                 <Info className="h-3 w-3" aria-hidden="true" />
                               </Button>

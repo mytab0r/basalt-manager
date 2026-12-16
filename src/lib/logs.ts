@@ -1,6 +1,7 @@
 export interface LogLine {
   id: number;
   seq: number;
+  timestamp: number;
   source: "basalt" | "ssh" | "app";
   stream: string;
   text: string;
@@ -44,7 +45,12 @@ export function logSourceLabel(source: string): string {
 
 export function formatLogLine(line: LogLine): string {
   const repeat = line.count > 1 ? ` (повтор x ${line.count})` : "";
-  return `[${logSourceLabel(line.source)}/${line.stream}] ${line.text}${repeat}`;
+  const time = new Date(line.timestamp).toLocaleTimeString("ru-RU", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  return `[${time}] [${logSourceLabel(line.source)}/${line.stream}] ${line.text}${repeat}`;
 }
 
 export function formatLogsForCopy(lines: readonly LogLine[]): string {
