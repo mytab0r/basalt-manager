@@ -89,6 +89,8 @@ pub fn run() {
             list_model_files,
             get_logs,
             clear_logs,
+            resolve_env_path_dir,
+            submit_bug_report,
         ])
         .setup(|app| {
             if let Some(state) = app.try_state::<AppState>() {
@@ -405,6 +407,13 @@ impl Events {
     fn from_app(app: &AppHandle) -> Self {
         let app = app.clone();
         Events(Arc::new(move |event, payload| {
+            if matches!(event, "tunnel-restart-failed" | "basalt-restart-failed") {
+                spawn_auto_report(
+                    &app,
+                    &format!("event-{}", event),
+                    format!("{}: {}", event, payload),
+                );
+            }
             app.emit(event, payload).ok();
         }))
     }
@@ -547,10 +556,26 @@ fn reap_basalt(state: &mut BasaltState) -> Option<std::io::Result<std::process::
 
 #[tauri::command]
 async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_json::Value) -> Result<String, String> {
+    let result = start_basalt_inner(app.clone(), state, config).await;
+    if let Err(err) = &result {
+        spawn_auto_report(
+            &app,
+            "basalt-start",
+            format!("Не удалось запустить Basalt: {}", err),
+        );
+    }
+    result
+}
+
+async fn start_basalt_inner(app: AppHandle, state: State<'_, AppState>, config: serde_json::Value) -> Result<String, String> {
     // Start and preview share launch_config: the argv/cwd shown is the argv/cwd spawned.
     let effective = state.settings.lock().unwrap().effective_config(&config);
     let launch = launch_config(&effective);
     reject_launch_model_args(&launch)?;
+    validate_env_prefix_dirs(&launch.env_prefix)?;
+    if cfg!(windows) {
+        validate_env_dll_present(&launch.env_prefix)?;
+    }
     let exe = launch.exe;
     let config_dir = launch.dir;
     let config_dir = config_dir.as_deref();
@@ -666,7 +691,13 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
                         basalt.restart_count += 1;
                         monitor_logger.app("stderr", format!("Basalt crashed (exit code: {:?}), restart #{}", exit_status.code(), basalt.restart_count));
                         basalt.last_error = Some(redact_text(&monitor_logger, &format!("Process crashed with code {:?}", exit_status.code())));
-                        app_clone.emit("basalt-crashed", format!("Process crashed with code {:?}", exit_status.code())).ok();
+                        let crash_msg = format!("Process crashed with code {:?}", exit_status.code());
+                        app_clone.emit("basalt-crashed", crash_msg.clone()).ok();
+                        spawn_auto_report(
+                            &app_clone,
+                            "basalt-crashed",
+                            format!("Basalt упал: {}", crash_msg),
+                        );
                         true
                     } else {
                         basalt.restart_count = 0;
@@ -678,7 +709,13 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
                     if !basalt.manually_stopped {
                         monitor_logger.app("stderr", format!("Basalt error: {}", e));
                         basalt.last_error = Some(redact_text(&monitor_logger, &format!("Process error: {}", e)));
-                        app_clone.emit("basalt-crashed", format!("Process error: {}", e)).ok();
+                        let crash_msg = format!("Process error: {}", e);
+                        app_clone.emit("basalt-crashed", crash_msg.clone()).ok();
+                        spawn_auto_report(
+                            &app_clone,
+                            "basalt-crashed",
+                            format!("Basalt упал: {}", crash_msg),
+                        );
                         true
                     } else {
                         basalt.active = false;
@@ -758,6 +795,11 @@ async fn start_basalt(app: AppHandle, state: State<'_, AppState>, config: serde_
                 }
                 update_tray_icon(&app_clone, "tray-stopped").ok();
                 app_clone.emit("basalt-restart-failed", "Max restart attempts reached").ok();
+                spawn_auto_report(
+                    &app_clone,
+                    "basalt-restart-failed",
+                    "Basalt: попытки автоперезапуска исчерпаны".to_string(),
+                );
             }
         }
     });
@@ -2378,6 +2420,617 @@ fn clear_logs(state: State<'_, AppState>) {
     state.logs.lock().unwrap().clear();
 }
 
+
+// ==================== Bug report ====================
+
+const BUG_REPORT_REPO: &str = "mytab0r/basalt-manager";
+const MAX_ISSUE_URL_LEN: usize = 7000;
+
+fn redact_json(value: &serde_json::Value, secrets: &[String]) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => {
+            serde_json::Value::String(redact_log_line(s, secrets))
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items.iter().map(|v| redact_json(v, secrets)).collect(),
+        ),
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_json(v, secrets)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn bug_report_title(comment: &str) -> String {
+    let first = comment.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let version = env!("CARGO_PKG_VERSION");
+    if first.is_empty() {
+        format!("Багрепорт из приложения v{}", version)
+    } else if first.chars().count() > 60 {
+        let short: String = first.chars().take(60).collect();
+        format!("Багрепорт: {}... (v{})", short, version)
+    } else {
+        format!("Багрепорт: {} (v{})", first, version)
+    }
+}
+
+fn bug_report_markdown(report: &serde_json::Value) -> String {
+    let pretty = |key: &str| {
+        serde_json::to_string_pretty(report.get(key).unwrap_or(&serde_json::Value::Null))
+            .unwrap_or_default()
+    };
+    let comment = report
+        .get("comment")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let mut out = format!(
+        "# Bug report: Basalt Manager {}\n\n_Отправлено из приложения Basalt Manager (секреты вырезаны)._\n\n## Что случилось\n\n{}\n\n## Окружение\n\n",
+        report
+            .get("app_version")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        if comment.is_empty() { "Не указано." } else { comment }
+    );
+    for key in ["app_version", "os", "arch", "timestamp_ms"] {
+        let val = match report.get(key) {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(v) => v.to_string(),
+            None => String::new(),
+        };
+        out.push_str(&format!("- {}: {}\n", key, val));
+    }
+    out.push_str(&format!(
+        "\n## Настройки (секреты вырезаны)\n\n```json\n{}\n```\n\n## Статус Basalt\n\n```json\n{}\n```\n\n## Статус туннеля\n\n```json\n{}\n```\n\n## Логи (секреты вырезаны)\n\n```text\n",
+        pretty("settings"),
+        pretty("server"),
+        pretty("tunnel")
+    ));
+    let lines = report
+        .get("logs")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for line in lines {
+        out.push_str(&format!(
+            "{} {} [{}] {} (x{})\n",
+            line.get("timestamp").and_then(|v| v.as_u64()).unwrap_or(0),
+            line.get("source").and_then(|v| v.as_str()).unwrap_or(""),
+            line.get("stream").and_then(|v| v.as_str()).unwrap_or(""),
+            line.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+            line.get("count").and_then(|v| v.as_u64()).unwrap_or(1),
+        ));
+    }
+    out.push_str("```\n");
+    out
+}
+
+/// Prefilled new-issue link. Truncates the body to fit a URL so the owner can
+/// still submit by hand when `gh` is unavailable; the full text stays local.
+fn github_issue_url(title: &str, body: &str) -> String {
+    let base = format!(
+        "https://github.com/{}/issues/new?title={}&labels=bug&body=",
+        BUG_REPORT_REPO,
+        urlencoding::encode(title)
+    );
+    let full = format!("{}{}", base, urlencoding::encode(body));
+    if full.len() <= MAX_ISSUE_URL_LEN {
+        return full;
+    }
+    let notice =
+        "\n\n... (отчёт сокращён для ссылки; полный текст сохранён локально и скопирован в буфер)";
+    let bounds: Vec<usize> = body
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(body.len()))
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = bounds.len() - 1;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let candidate = format!(
+            "{}{}{}",
+            base,
+            urlencoding::encode(&body[..bounds[mid]]),
+            urlencoding::encode(notice)
+        );
+        if candidate.len() <= MAX_ISSUE_URL_LEN {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    format!(
+        "{}{}{}",
+        base,
+        urlencoding::encode(&body[..bounds[lo]]),
+        urlencoding::encode(notice)
+    )
+}
+
+/// Best-effort automatic issue creation when the user has authenticated `gh`.
+/// Piped stdin/stdout, no console window, bounded wait.
+async fn create_issue_via_gh(title: &str, body: &str) -> Option<String> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = Command::new("gh");
+    hide_console_window(&mut cmd);
+    cmd.args([
+        "issue",
+        "create",
+        "--repo",
+        BUG_REPORT_REPO,
+        "--label",
+        "bug",
+        "--title",
+        title,
+        "--body-file",
+        "-",
+    ])
+    .env("GH_PROMPT_DISABLED", "1")
+    .env("NO_COLOR", "1")
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let write = async {
+            stdin.write_all(body.as_bytes()).await?;
+            stdin.shutdown().await
+        };
+        if tokio::time::timeout(Duration::from_secs(10), write)
+            .await
+            .ok()?
+            .is_err()
+        {
+            return None;
+        }
+    }
+    let out = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("https://github.com/"))
+        .map(str::to_string)
+}
+
+fn open_url_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    hide_console_window(&mut cmd);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Не удалось открыть браузер: {}", e))
+}
+
+fn save_bug_report(report: &serde_json::Value, timestamp_ms: u64) -> Result<PathBuf, String> {
+    let dir = dirs::config_dir()
+        .ok_or_else(|| "Не удалось определить каталог конфигурации".to_string())?
+        .join("basalt-manager")
+        .join("bugreports");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(format!("bugreport-{}.json", timestamp_ms));
+    let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("{}: {}", path.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+struct AutoReportGate {
+    in_flight: bool,
+    last: Vec<(String, Instant)>,
+}
+
+static AUTO_REPORT_GATE: OnceLock<Mutex<AutoReportGate>> = OnceLock::new();
+
+fn auto_report_begin(key: &str) -> bool {
+    let now = Instant::now();
+    let mut gate = AUTO_REPORT_GATE
+        .get_or_init(|| Mutex::new(AutoReportGate { in_flight: false, last: Vec::new() }))
+        .lock()
+        .unwrap();
+    if gate.in_flight {
+        return false;
+    }
+    gate.last
+        .retain(|(_, t)| now.duration_since(*t) < Duration::from_secs(6 * 3600));
+    if gate
+        .last
+        .iter()
+        .any(|(k, t)| k == key && now.duration_since(*t) < Duration::from_secs(3600))
+    {
+        return false;
+    }
+    if gate
+        .last
+        .iter()
+        .any(|(_, t)| now.duration_since(*t) < Duration::from_secs(120))
+    {
+        return false;
+    }
+    gate.in_flight = true;
+    gate.last.push((key.to_string(), now));
+    true
+}
+
+struct AutoReportReset;
+
+impl Drop for AutoReportReset {
+    fn drop(&mut self) {
+        if let Some(gate) = AUTO_REPORT_GATE.get() {
+            if let Ok(mut gate) = gate.lock() {
+                gate.in_flight = false;
+            }
+        }
+    }
+}
+
+async fn run_hidden_capture(
+    cmd: &str,
+    args: &[&str],
+    stdin_data: Option<&str>,
+    timeout: Duration,
+    envs: &[(&str, &str)],
+) -> Option<String> {
+    let mut c = Command::new(cmd);
+    hide_console_window(&mut c);
+    c.args(args)
+        .stdin(if stdin_data.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    let mut child = c.spawn().ok()?;
+    if let Some(data) = stdin_data {
+        use tokio::io::AsyncWriteExt;
+        if let Some(mut stdin) = child.stdin.take() {
+            let write = async {
+                stdin.write_all(data.as_bytes()).await?;
+                stdin.shutdown().await
+            };
+            if tokio::time::timeout(Duration::from_secs(3), write)
+                .await
+                .ok()?
+                .is_err()
+            {
+                return None;
+            }
+        }
+    }
+    let out = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn parse_git_credential_password(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix("password="))
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+}
+
+/// Token sources, in order: env, gh CLI, cached git credential (GCM/cache).
+async fn resolve_github_token() -> Option<String> {
+    for key in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        if let Ok(value) = std::env::var(key) {
+            let token = value.trim();
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    if let Some(out) = run_hidden_capture("gh", &["auth", "token"], None, Duration::from_secs(5), &[]).await {
+        if let Some(token) = out.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return Some(token.to_string());
+        }
+    }
+    let out = run_hidden_capture(
+        "git",
+        &["credential", "fill"],
+        Some("protocol=https\nhost=github.com\n\n"),
+        Duration::from_secs(6),
+        &[("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never")],
+    )
+    .await?;
+    parse_git_credential_password(&out)
+}
+
+async fn create_issue_via_token(title: &str, body: &str) -> Option<String> {
+    let token = resolve_github_token().await?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .ok()?;
+    let resp = client
+        .post(format!("https://api.github.com/repos/{}/issues", BUG_REPORT_REPO))
+        .header("Authorization", format!("Bearer {}", token))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", format!("basalt-manager/{}", env!("CARGO_PKG_VERSION")))
+        .json(&serde_json::json!({ "title": title, "body": body, "labels": ["bug"] }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let value: serde_json::Value = resp.json().await.ok()?;
+    value
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+async fn post_issue_to_relay(
+    url: &str,
+    key: &str,
+    title: &str,
+    body: &str,
+) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(format!("basalt-manager/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+    let mut req = client.post(url).json(&serde_json::json!({
+        "title": title,
+        "body": body,
+        "app_version": env!("CARGO_PKG_VERSION"),
+    }));
+    if !key.is_empty() {
+        req = req.header("X-Report-Key", key);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let value: serde_json::Value = resp.json().await.ok()?;
+    value
+        .get("issue_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+fn relay_report_config() -> Option<(&'static str, &'static str)> {
+    let url = option_env!("BASALT_REPORT_URL")?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    Some((url, option_env!("BASALT_REPORT_KEY").unwrap_or("")))
+}
+
+async fn create_issue_remote(title: &str, body: &str) -> Option<String> {
+    if let Some((url, key)) = relay_report_config() {
+        if let Some(issue_url) = post_issue_to_relay(url, key, title, body).await {
+            return Some(issue_url);
+        }
+    }
+    if let Some(url) = create_issue_via_gh(title, body).await {
+        return Some(url);
+    }
+    create_issue_via_token(title, body).await
+}
+
+struct BugReportBundle {
+    report: serde_json::Value,
+    markdown: String,
+    title: String,
+    timestamp_ms: u64,
+}
+
+async fn collect_bug_report(
+    state: &AppState,
+    comment: Option<String>,
+) -> Result<BugReportBundle, String> {
+    let logger = state.logger();
+    let (effective, view, api_key) = {
+        let mut store = state.settings.lock().unwrap();
+        let events = Events::noop();
+        if store.migration_error.is_some() {
+            let _ = store.attempt_migration(&logger, &events);
+        }
+        (
+            store.effective_config(&serde_json::json!({})),
+            store.settings_view(),
+            store.api_key.clone(),
+        )
+    };
+    let mut secrets = state.secrets.read().unwrap().clone();
+    for value in secrets_from_effective(&effective)
+        .into_iter()
+        .chain(api_key)
+    {
+        if !secrets.contains(&value) {
+            secrets.push(value);
+        }
+    }
+
+    let (saved_url, spawned, uptime, pid, last_error) = {
+        let b = state.basalt.lock().unwrap();
+        let (spawned, uptime) = basalt_status_snapshot(&b);
+        (
+            b.url.clone(),
+            spawned,
+            uptime,
+            b.child.as_ref().and_then(|c| c.id()),
+            b.last_error.clone(),
+        )
+    };
+    let url = status_url(saved_url.as_deref(), &effective);
+    let selected_model = effective
+        .get("selected_model")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let health_ok = basalt_health_ok(&url).await;
+    let server = build_server_info(
+        spawned,
+        health_ok,
+        pid,
+        uptime,
+        url,
+        selected_model,
+        last_error,
+    );
+    let tunnel = {
+        let mut t = state.tunnel.lock().unwrap();
+        tunnel_state_json(&mut t)
+    };
+    let logs = serde_json::to_value(state.logs.lock().unwrap().since(None))
+        .unwrap_or_else(|_| serde_json::json!([]));
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let comment = redact_log_line(comment.unwrap_or_default().trim(), &secrets);
+    let report = redact_json(
+        &serde_json::json!({
+            "schema": 1,
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "timestamp_ms": timestamp_ms,
+            "comment": comment,
+            "settings": view,
+            "server": server,
+            "tunnel": tunnel,
+            "logs": logs,
+        }),
+        &secrets,
+    );
+    let markdown = bug_report_markdown(&report);
+    let title = bug_report_title(&comment);
+    Ok(BugReportBundle {
+        report,
+        markdown,
+        title,
+        timestamp_ms,
+    })
+}
+
+async fn auto_submit_bug_report(app: AppHandle, key: String, context: String) {
+    if !auto_report_begin(&key) {
+        return;
+    }
+    let _reset = AutoReportReset;
+    let bundle = {
+        let state = app.state::<AppState>();
+        match collect_bug_report(&state, Some(context)).await {
+            Ok(bundle) => bundle,
+            Err(_) => return,
+        }
+    };
+    let saved = save_bug_report(&bundle.report, bundle.timestamp_ms);
+    let logger = app.state::<AppState>().logger();
+    if let Some(url) = create_issue_remote(&bundle.title, &bundle.markdown).await {
+        logger.app("app", format!("Автоотчёт отправлен: {}", url));
+        return;
+    }
+    match saved {
+        Ok(path) => logger.app(
+            "app",
+            format!("Автоотчёт сохранён локально: {}", path.display()),
+        ),
+        Err(e) => logger.app("stderr", format!("Автоотчёт не сохранён: {}", e)),
+    }
+}
+
+fn spawn_auto_report(app: &AppHandle, key: &str, context: String) {
+    let app = app.clone();
+    let key = key.to_string();
+    tokio::spawn(async move {
+        auto_submit_bug_report(app, key, context).await;
+    });
+}
+
+/// Collects redacted logs, settings, launch/server/tunnel state and submits
+/// them: via `gh issue create`/GitHub API if available, else saves a local
+/// JSON, copies the Markdown (UI) and opens a prefilled new-issue page.
+#[tauri::command]
+async fn submit_bug_report(
+    state: State<'_, AppState>,
+    comment: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let bundle = collect_bug_report(&state, comment).await?;
+    let (file, file_error) = match save_bug_report(&bundle.report, bundle.timestamp_ms) {
+        Ok(path) => (Some(path.to_string_lossy().into_owned()), None),
+        Err(e) => (None, Some(e)),
+    };
+
+    if let Some(issue_url) = create_issue_remote(&bundle.title, &bundle.markdown).await {
+        return Ok(serde_json::json!({
+            "mode": "issue",
+            "issue_url": issue_url,
+            "github_url": issue_url,
+            "opened": true,
+            "file": file,
+            "file_error": file_error,
+            "markdown": bundle.markdown,
+        }));
+    }
+
+    let github_url = github_issue_url(&bundle.title, &bundle.markdown);
+    let (opened, open_error) = match open_url_in_browser(&github_url) {
+        Ok(()) => (true, None),
+        Err(e) => (false, Some(e)),
+    };
+    Ok(serde_json::json!({
+        "mode": "browser",
+        "issue_url": serde_json::Value::Null,
+        "github_url": github_url,
+        "opened": opened,
+        "open_error": open_error,
+        "file": file,
+        "file_error": file_error,
+        "markdown": bundle.markdown,
+    }))
+}
+
 // ==================== api-key file & PATH helpers ====================
 
 fn api_key_file_name(pid: u32) -> String {
@@ -2523,18 +3176,92 @@ fn path_list_separator() -> char {
     if cfg!(windows) { ';' } else { ':' }
 }
 
-/// Prepend configured PATH entries (split by `sep`, trimmed, empty dropped) to
-/// the inherited PATH (split by the real OS via split_paths), joined with `sep`.
-fn merge_env_path(existing: &OsStr, configured: &str, sep: char) -> Option<OsString> {
-    if configured.trim().is_empty() {
+/// Relative tails that lead from a picked folder to the nvidia cu13 DLL dir.
+const ENV_DLL_TAILS: &[&str] = &[
+    ".venv/Lib/site-packages/nvidia/cu13/bin/x86_64",
+    "venv/Lib/site-packages/nvidia/cu13/bin/x86_64",
+    "Lib/site-packages/nvidia/cu13/bin/x86_64",
+    "site-packages/nvidia/cu13/bin/x86_64",
+    "nvidia/cu13/bin/x86_64",
+    "cu13/bin/x86_64",
+    "bin/x86_64",
+    "x86_64",
+];
+
+fn env_dll_dir_missing(dir: &Path) -> Vec<&'static str> {
+    ENV_DLL_NAMES
+        .iter()
+        .copied()
+        .filter(|name| !dir.join(name).is_file())
+        .collect()
+}
+
+fn env_dll_dir_has_dll(dir: &Path) -> bool {
+    env_dll_dir_missing(dir).is_empty()
+}
+
+/// Find the nvidia cu13 DLL dir from any folder the owner picked (basalt root,
+/// .venv, site-packages, nvidia, x86_64 itself). Prefers a dir with the DLL.
+fn find_env_dll_dir(picked: &Path) -> Option<PathBuf> {
+    if !picked.is_dir() {
         return None;
     }
-    let mut all: Vec<String> = configured
+    if env_dll_dir_has_dll(picked) {
+        return Some(picked.to_path_buf());
+    }
+    let mut fallback: Option<PathBuf> = None;
+    for ancestor in picked.ancestors().take(4) {
+        for tail in ENV_DLL_TAILS {
+            let mut cand = ancestor.to_path_buf();
+            for seg in tail.split('/') {
+                cand.push(seg);
+            }
+            if !cand.is_dir() {
+                continue;
+            }
+            if env_dll_dir_has_dll(&cand) {
+                return Some(cand);
+            }
+            if fallback.is_none() {
+                fallback = Some(cand);
+            }
+        }
+    }
+    fallback
+}
+
+fn normalize_env_dir(raw: &str) -> String {
+    match find_env_dll_dir(Path::new(raw)) {
+        Some(found) if found != Path::new(raw) => found.to_string_lossy().into_owned(),
+        _ => raw.to_string(),
+    }
+}
+
+#[tauri::command]
+fn resolve_env_path_dir(dir: String) -> Result<serde_json::Value, String> {
+    let picked = PathBuf::from(dir.trim());
+    if !picked.is_dir() {
+        return Err(format!("Папка не найдена: {}", picked.display()));
+    }
+    let resolved = find_env_dll_dir(&picked).map(|p| p.to_string_lossy().into_owned());
+    Ok(serde_json::json!({ "resolved": resolved }))
+}
+
+/// Configured PATH entries: split by `sep`, trimmed, empty dropped, and a
+/// picked ancestor folder resolved to the nvidia cu13 DLL dir inside it.
+fn configured_env_paths(configured: &str, sep: char) -> Vec<String> {
+    configured
         .split(sep)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
+        .map(normalize_env_dir)
+        .collect()
+}
+
+/// Prepend configured PATH entries to the inherited PATH (split by the real
+/// OS via split_paths), joined with `sep`.
+fn merge_env_path(existing: &OsStr, configured: &str, sep: char) -> Option<OsString> {
+    let mut all = configured_env_paths(configured, sep);
     if all.is_empty() {
         return None;
     }
@@ -2545,6 +3272,51 @@ fn merge_env_path(existing: &OsStr, configured: &str, sep: char) -> Option<OsStr
         }
     }
     Some(OsString::from(all.join(&sep.to_string())))
+}
+
+/// Fail loud before spawn when the configured DLL directory does not exist:
+/// basalt.exe otherwise dies with an OS dialog about a missing DLL.
+fn validate_env_prefix_dirs(prefix: &[String]) -> Result<(), String> {
+    for dir in prefix {
+        // `%VAR%` entries are expanded only by the Windows shell, not by Rust.
+        if dir.contains('%') {
+            continue;
+        }
+        if !Path::new(dir).is_dir() {
+            return Err(format!(
+                "Каталог из PATH-префикса (basalt_env_path) не существует: {}. Укажите каталог с DLL, на Windows это <папка basalt>\\.venv\\Lib\\site-packages\\nvidia\\cu13\\bin\\x86_64",
+                dir
+            ));
+        }
+    }
+    Ok(())
+}
+
+const ENV_DLL_NAMES: &[&str] = &["cublas64_13.dll", "cublasLt64_13.dll"];
+
+fn env_prefix_contains_dll(prefix: &[String]) -> bool {
+    prefix
+        .iter()
+        .filter(|dir| !dir.contains('%'))
+        .any(|dir| env_dll_dir_has_dll(Path::new(dir)))
+}
+
+/// On Windows basalt.exe dies with a bare missing-DLL dialog when the
+/// configured PATH prefix exists but holds no cu13 libraries; fail before spawn.
+fn validate_env_dll_present(prefix: &[String]) -> Result<(), String> {
+    // `%VAR%` entries are expanded only by the Windows shell; cannot inspect.
+    if prefix.is_empty() || prefix.iter().any(|d| d.contains('%')) || env_prefix_contains_dll(prefix) {
+        return Ok(());
+    }
+    let missing = prefix
+        .iter()
+        .find(|dir| !dir.contains('%'))
+        .map(|dir| env_dll_dir_missing(Path::new(dir)))
+        .unwrap_or_else(|| ENV_DLL_NAMES.to_vec());
+    Err(format!(
+        "В PATH-префиксе (basalt_env_path) нет {}: Basalt не найдёт DLL. Укажите каталог <папка basalt>\\.venv\\Lib\\site-packages\\nvidia\\cu13\\bin\\x86_64 или выберите папку basalt в поле PATH-префикса",
+        missing.join(" и ")
+    ))
 }
 
 
@@ -2977,6 +3749,7 @@ struct LaunchConfig {
     dir: Option<String>,
     args: Vec<String>,
     env_path: Option<OsString>,
+    env_prefix: Vec<String>,
     used_fallback: bool,
     needs_api_key_file: bool,
     api_key: Option<String>,
@@ -3205,8 +3978,10 @@ fn launch_config(config: &serde_json::Value) -> LaunchConfig {
         .get("basalt_env_path")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let sep = path_list_separator();
+    let env_prefix = configured_env_paths(env_cfg, sep);
     let existing_path = std::env::var_os("PATH").unwrap_or_default();
-    let env_path = merge_env_path(&existing_path, env_cfg, path_list_separator());
+    let env_path = merge_env_path(&existing_path, env_cfg, sep);
 
     let api_key = field_key.or_else(|| manual_api_key_value(&tokens));
 
@@ -3215,6 +3990,7 @@ fn launch_config(config: &serde_json::Value) -> LaunchConfig {
         dir,
         args,
         env_path,
+        env_prefix,
         used_fallback: parsed.used_fallback,
         needs_api_key_file: want_key,
         api_key,
@@ -3273,9 +4049,19 @@ fn render_display(lc: &LaunchConfig) -> String {
     } else {
         format!("{} {}", exe, args.iter().map(|a| quote_segment(a)).collect::<Vec<_>>().join(" "))
     };
-    match lc.dir.as_deref().filter(|d| !d.is_empty()) {
+    let cmd = match lc.dir.as_deref().filter(|d| !d.is_empty()) {
         Some(dir) => format!("cd {} && {}", quote_always(dir), cmd),
         None => cmd,
+    };
+    if lc.env_prefix.is_empty() {
+        return cmd;
+    }
+    let sep = path_list_separator();
+    let prefix = lc.env_prefix.join(&sep.to_string());
+    if cfg!(windows) {
+        format!("$env:PATH=\"{}{}$env:PATH\"; {}", prefix, sep, cmd)
+    } else {
+        format!("PATH=\"{}{}$PATH\" {}", prefix, sep, cmd)
     }
 }
 
@@ -4640,8 +5426,12 @@ Host other
         let lc = LaunchConfig {
             exe: "a b".into(),
             dir: Some("d\"x".into()),
-            args: vec!["".into(), "ok".into()],
+            args: vec![
+                "".into(),
+                "ok".into(),
+            ],
             env_path: None,
+            env_prefix: vec![],
             used_fallback: false,
             needs_api_key_file: false,
             api_key: None,
@@ -4654,6 +5444,7 @@ Host other
             dir: None,
             args: vec![],
             env_path: None,
+            env_prefix: vec![],
             used_fallback: false,
             needs_api_key_file: false,
             api_key: None,
@@ -4661,7 +5452,196 @@ Host other
             ignored_manual_flags: vec![],
         };
         assert_eq!(render_display(&lc2), "\"C:\\x\\b.exe\"");
+        let sep = path_list_separator();
+        let lc3 = LaunchConfig {
+            exe: "basalt.exe".into(),
+            dir: Some(
+                if cfg!(windows) { r"D:\Claude\basalt" } else { "/cfg" }.into(),
+            ),
+            args: vec!["serve".into()],
+            env_path: None,
+            env_prefix: vec!["dll".into(), "extra".into()],
+            used_fallback: false,
+            needs_api_key_file: false,
+            api_key: None,
+            effective_config: None,
+            ignored_manual_flags: vec![],
+        };
+        let shown = render_display(&lc3);
+        let expected = if cfg!(windows) {
+            format!("$env:PATH=\"dll{sep}extra{sep}$env:PATH\"; ")
+        } else {
+            format!("PATH=\"dll{sep}extra{sep}$PATH\" ")
+        };
+        assert!(shown.starts_with(&expected), "{}", shown);
         assert_eq!(preview_basalt_effective(&serde_json::json!({"basalt_extra_args": "--x \"a"})).unwrap().used_fallback, true);
+    }
+
+    #[test]
+    fn preview_display_shows_env_prefix_from_config() {
+        let sep = path_list_separator();
+        let cfg = serde_json::json!({"basalt_env_path": format!(" <d1> {sep} <d2> ")});
+        let lc = launch_config(&cfg);
+        assert_eq!(lc.env_prefix, vec!["<d1>".to_string(), "<d2>".to_string()]);
+        let shown = render_display(&lc);
+        let expected = if cfg!(windows) {
+            "$env:PATH=\"<d1>;<d2>;$env:PATH\"; "
+        } else {
+            "PATH=\"<d1>:<d2>:$PATH\" "
+        };
+        assert!(shown.starts_with(expected), "{}", shown);
+        assert!(!render_display(&launch_config(&serde_json::json!({}))).contains("PATH"));
+    }
+
+    #[test]
+    fn validate_env_prefix_dirs_reports_missing_dir() {
+        let dir = std::env::temp_dir().join(format!("basalt-env-prefix-validate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(validate_env_prefix_dirs(&[dir.to_string_lossy().into_owned()]).is_ok());
+        assert!(validate_env_prefix_dirs(&[]).is_ok());
+        assert!(validate_env_prefix_dirs(&["%SOME_VAR%".to_string()]).is_ok());
+        let missing = dir.join("nope");
+        let err = validate_env_prefix_dirs(&[missing.to_string_lossy().into_owned()]).unwrap_err();
+        assert!(err.contains("basalt_env_path"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_env_dll_present_checks_dll_file() {
+        let dir = std::env::temp_dir().join(format!("basalt-dll-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        assert!(validate_env_dll_present(&[]).is_ok());
+        assert!(validate_env_dll_present(&["%SOME_VAR%".to_string()]).is_ok());
+        let err = validate_env_dll_present(&[d.clone()]).unwrap_err();
+        assert!(
+            err.contains("basalt_env_path")
+                && err.contains("cublas64_13.dll")
+                && err.contains("cublasLt64_13.dll"),
+            "{}",
+            err
+        );
+        std::fs::write(dir.join("cublasLt64_13.dll"), b"").unwrap();
+        let partial = validate_env_dll_present(&[d.clone()]).unwrap_err();
+        assert!(partial.contains("cublas64_13.dll"), "{}", partial);
+        assert!(!partial.contains("cublasLt64_13.dll"), "{}", partial);
+        std::fs::write(dir.join("cublas64_13.dll"), b"").unwrap();
+        assert!(validate_env_dll_present(&[d]).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_git_credential_password_reads_password_line() {
+        let out = "protocol=https\nhost=github.com\nusername=mytab0r\npassword=gho_abc123\n";
+        assert_eq!(parse_git_credential_password(out).as_deref(), Some("gho_abc123"));
+        assert_eq!(parse_git_credential_password("protocol=https\n"), None);
+        assert_eq!(parse_git_credential_password("password=   \n"), None);
+    }
+
+    #[test]
+    fn relay_post_sends_json_and_reads_issue_url() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut body_len = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 { break; }
+                buf.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    if body_len == 0 {
+                        let header = text[..pos].to_ascii_lowercase();
+                        body_len = header.lines().find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+                    }
+                    if buf.len() >= pos + 4 + body_len { break; }
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            let body = b"{\"issue_url\":\"https://github.com/x/y/issues/1\"}";
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            ).unwrap();
+            sock.write_all(body).unwrap();
+            text
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let url = format!("http://{}/report", addr);
+        let got = rt.block_on(post_issue_to_relay(&url, "test-key", "Заголовок", "Тело"));
+        let req = server.join().unwrap();
+        assert_eq!(got.as_deref(), Some("https://github.com/x/y/issues/1"));
+        assert!(req.starts_with("POST /report HTTP/1.1"));
+        assert!(req.contains("x-report-key: test-key") || req.contains("X-Report-Key: test-key"));
+        assert!(req.contains("\"title\":\"Заголовок\""));
+        assert!(req.contains("\"body\":\"Тело\""));
+    }
+
+    #[test]
+    fn bug_report_redacts_secrets_and_truncates_url() {
+        let secrets = vec!["sk-super-secret-123".to_string()];
+        let report = redact_json(
+            &serde_json::json!({
+                "app_version": "0.2.9",
+                "comment": "упало с ключом sk-super-secret-123",
+                "settings": { "basalt_extra_args": "--api-key=sk-super-secret-123", "basalt_env_path": "C:\\x" },
+                "server": { "state": "offline" },
+                "tunnel": { "state": "stopped" },
+                "logs": [{"timestamp": 1, "source": "basalt", "stream": "stderr", "text": "Authorization: Bearer sk-super-secret-123", "count": 2}],
+            }),
+            &secrets,
+        );
+        let serialized = report.to_string();
+        assert!(!serialized.contains("sk-super-secret-123"), "{}", serialized);
+        assert!(serialized.contains("[REDACTED]"), "{}", serialized);
+        let md = bug_report_markdown(&report);
+        assert!(md.contains("## Настройки") && md.contains("## Логи"), "{}", md);
+        assert!(!md.contains("sk-super-secret-123"), "{}", md);
+
+        let long_body = "строка лога\n".repeat(3000);
+        let url = github_issue_url("Заголовок", &long_body);
+        assert!(url.len() <= MAX_ISSUE_URL_LEN, "{}", url.len());
+        assert!(url.starts_with("https://github.com/mytab0r/basalt-manager/issues/new?"));
+        assert!(url.contains("labels=bug"));
+        assert!(github_issue_url("T", "body").ends_with("body=body"));
+        let title = bug_report_title("  первая строка\nвторая строка");
+        assert!(title.contains("первая строка") && !title.contains('\n'), "{}", title);
+        assert!(bug_report_title("  ").contains("Багрепорт"));
+    }
+
+    #[test]
+    fn find_env_dll_dir_resolves_picked_ancestors_and_normalizes() {
+        let root = std::env::temp_dir().join(format!("basalt-env-pick-{}", std::process::id()));
+        let dll_dir = root
+            .join(".venv")
+            .join("Lib")
+            .join("site-packages")
+            .join("nvidia")
+            .join("cu13")
+            .join("bin")
+            .join("x86_64");
+        std::fs::create_dir_all(&dll_dir).unwrap();
+        std::fs::write(dll_dir.join("cublas64_13.dll"), b"").unwrap();
+        std::fs::write(dll_dir.join("cublasLt64_13.dll"), b"").unwrap();
+        for picked in [
+            root.clone(),
+            root.join(".venv"),
+            root.join(".venv").join("Lib").join("site-packages"),
+            root.join(".venv").join("Lib").join("site-packages").join("nvidia"),
+            root.join(".venv").join("Lib").join("site-packages").join("nvidia").join("cu13").join("bin"),
+            dll_dir.clone(),
+        ] {
+            assert_eq!(find_env_dll_dir(&picked), Some(dll_dir.clone()), "{:?}", picked);
+        }
+        assert_eq!(normalize_env_dir(&root.to_string_lossy()), dll_dir.to_string_lossy());
+        assert_eq!(normalize_env_dir("<missing>"), "<missing>");
+        assert!(find_env_dll_dir(&root.join("no-such-dir")).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // ==================== models dir + scan ====================
@@ -7870,5 +8850,7 @@ Host other
             handle.await.unwrap();
         });
     }
+
+
 
 }

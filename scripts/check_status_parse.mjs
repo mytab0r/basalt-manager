@@ -9,6 +9,7 @@ import {
   formatTunnelState,
   formatServerState,
   serverHealth,
+  shouldApplyStatusSeq,
   formatTunnelRestarting,
   formatTunnelRestartFailed,
   DEFAULT_TUNNEL_STATE,
@@ -226,5 +227,10 @@ assert.equal(
 );
 assert.equal(formatTunnelRestartFailed({}), "Туннель не восстановился");
 assert.ok(!formatTunnelRestartFailed({ attempts: 2, delay_secs: 5 }).includes("[object Object]"));
+
+// Status polling guard: in-order slow responses apply; stale ones are dropped.
+assert.equal(shouldApplyStatusSeq(1, 0), true);
+assert.equal(shouldApplyStatusSeq(2, 1), true);
+assert.equal(shouldApplyStatusSeq(1, 2), false);
 
 console.log("status parse OK");

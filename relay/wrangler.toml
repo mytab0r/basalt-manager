@@ -1,0 +1,3 @@
+name = "basalt-report-relay"
+main = "report-worker.js"
+compatibility_date = "2025-01-01"

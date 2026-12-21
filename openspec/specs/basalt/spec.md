@@ -75,7 +75,9 @@ ux-fixes-round3 (2026-12-14), round4-basalt-parity (2026-12-15).
   `basalt_api_key`, `basalt_env_path`, `basalt_extra_args`. Источник истины -
   `launch_config`. `LaunchPreview { exe, dir, args, display, used_fallback,
   redacted, effective_config, ignored_manual_flags }`. `display` показывает
-  `[serve] [--config <effective>] [--api-key-file <run-path>] <extra...>`;
+  префикс PATH из `basalt_env_path` (`$env:PATH="<dirs>;$env:PATH"; ...` на
+  Windows, `PATH="<dirs>:$PATH" ...` на Unix; при пустом поле префикса нет),
+  затем `cd "<dir>" && "<exe>" [serve] [--config <effective>] [--api-key-file <run-path>] <extra...>`;
   значения `--api-key <v>`/`--api-key=<v>` в extra args, display и args
   заменены на `[REDACTED]`, `redacted=true`. Значение `basalt_api_key` не
   попадает в args/display/ошибки; путь `--api-key-file` может быть виден.
@@ -619,11 +621,39 @@ ux-fixes-round3 (2026-12-14), round4-basalt-parity (2026-12-15).
   значение в secrets; строка 1 без ключа; строка 2 с percent-encoded ключом
   маскируется; короткий секрет <6 не ломает лог.
 
-- Given `basalt_env_path=C:\venv\nvidia\cu13\bin\x86_64` и прочие поля.
+- Given `basalt_env_path=C:\basalt\.venv\Lib\site-packages\nvidia\cu13\bin\x86_64` и прочие поля.
   When Start и авто-рестарт.
   Then PATH начинается с каталога и `;` (Windows)/`:` (Unix) + inherited;
-  при пустом поле PATH не меняется; pure `merge_env_path` проверена с `;` и
-  `:` на Linux.
+  при пустом поле PATH не меняется; preview показывает PATH-префикс;
+  несуществующий каталог из `basalt_env_path` (кроме `%VAR%`) до spawn
+  даёт русскую ошибку с примером пути; выбор папки кнопкой и запись-предок
+  в `basalt_env_path` резолвятся в найденный `nvidia\cu13\bin\x86_64`
+  (basalt, .venv, site-packages, nvidia, cu13, bin, x86_64), приоритет
+  каталогу с обеими DLL `cublas64_13.dll` и `cublasLt64_13.dll`; UI пишет «Найдено: ...» или предупреждение;
+  pure `merge_env_path` проверена с `;`
+  и `:` на Linux.
+
+- Given на Windows `basalt_env_path` указывает на существующий каталог без
+  `cublas64_13.dll` или `cublasLt64_13.dll`.
+  When Start.
+  Then ошибка до spawn с именами недостающих DLL и примером правильного пути, процесс не запускается.
+
+- Given в логах/настройках/комментарии есть API-ключ.
+  When пользователь нажал «Багрепорт» -> «Отправить багрепорт».
+  Then секрет заменён на `[REDACTED]`; при доступном `gh`/GitHub-токене
+  создаётся issue в `mytab0r/basalt-manager` с логами, настройками и
+  статусами, иначе сохраняется JSON в `<config>/basalt-manager/bugreports/`,
+  полный markdown копируется в буфер и открывается prefilled `issues/new`
+  (URL <= 7000 байт).
+
+- Given ошибка Start Basalt/туннеля или события `basalt-crashed`,
+  `basalt-restart-failed`, `tunnel-restart-failed`.
+  When срабатывает триггер.
+  Then в фоне собирается и отправляется отчёт тем же `create_issue_remote`
+  (gh, иначе REST API с токеном из env/`gh auth token`/`git credential fill`),
+  без браузера и диалогов; при неудаче тихо сохраняется локальный JSON;
+  gate не даёт параллельных отчётов и повторяет не чаще 1 раза в час на ключ
+  триггера и 120с глобально.
 
 - Given Stop, spawn error, supervisor exhaustion или tray quit.
   When процесс завершается.

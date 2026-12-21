@@ -12,6 +12,7 @@ import {
   deriveTunnelUi,
   deriveServerUi,
   serverHealth,
+  shouldApplyStatusSeq,
   formatTunnelRestarting,
   formatTunnelRestartFailed,
   DEFAULT_TUNNEL_STATE,
@@ -55,7 +56,7 @@ import {
   type FieldSpec,
 } from "@/lib/config";
 import {
-  Play, Square, AlertCircle, Search, Download,
+  Play, Square, AlertCircle, Search, Download, Send,
   HardDrive, Cpu, ArrowUpCircle, Server, Network, FolderOpen, Sun, Moon, Settings as SettingsIcon, Info, X, ChevronDown, Loader2, RefreshCw
 } from "lucide-react";
 
@@ -177,6 +178,17 @@ interface SaveSettingsResult {
   basalt_extra_args: string;
 }
 
+interface BugReportResult {
+  mode: "issue" | "browser";
+  issue_url: string | null;
+  github_url: string;
+  opened: boolean;
+  open_error?: string | null;
+  file: string | null;
+  file_error?: string | null;
+  markdown: string;
+}
+
 function buildLaunchConfig(settings: AppSettings, apiKeyInput: string) {
   return {
     basalt_path: settings.basalt_path,
@@ -291,6 +303,60 @@ function normalizeLocalModels(data: unknown): LocalModelInfo[] {
   }).filter((m) => m.name);
 }
 
+function useModalFocusTrap(
+  open: boolean,
+  dialogRef: { current: HTMLDivElement | null },
+  onClose: () => void,
+) {
+  useEffect(() => {
+    if (!open) return;
+    const dialog = dialogRef.current;
+    const getFocusable = () => {
+      if (!dialog) return [] as HTMLElement[];
+      return Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+    };
+    const raf = requestAnimationFrame(() => {
+      const list = getFocusable();
+      (list[0] ?? dialog)?.focus();
+    });
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const list = getFocusable();
+      if (list.length === 0) {
+        e.preventDefault();
+        dialog?.focus();
+        return;
+      }
+      const first = list[0];
+      const last = list[list.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !dialog?.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialog?.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, dialogRef, onClose]);
+}
+
 function App() {
   const [tab, setTab] = useState<Tab>("server");
   const [serverInfo, setServerInfo] = useState<ServerInfo>(DEFAULT_SERVER_INFO);
@@ -377,6 +443,16 @@ function App() {
   const logsButtonRef = useRef<HTMLButtonElement>(null);
   const logsDialogRef = useRef<HTMLDivElement>(null);
 
+  // Bug report (REQ-basalt-023): logs + settings + status to GitHub Issues.
+  const [bugOpen, setBugOpen] = useState(false);
+  const [bugComment, setBugComment] = useState("");
+  const [bugBusy, setBugBusy] = useState(false);
+  const [bugError, setBugError] = useState<string | null>(null);
+  const [bugResult, setBugResult] = useState<BugReportResult | null>(null);
+  const [bugCopied, setBugCopied] = useState<boolean | null>(null);
+  const bugButtonRef = useRef<HTMLButtonElement>(null);
+  const bugDialogRef = useRef<HTMLDivElement>(null);
+
   // Settings
   const [settings, setSettings] = useState<AppSettings>({});
   const [settingsLoaded, setSettingsLoaded] = useState(false);
@@ -404,6 +480,7 @@ function App() {
   const [previewPending, setPreviewPending] = useState(true);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const previewSeq = useRef(0);
+  const [envPathNote, setEnvPathNote] = useState<string | null>(null);
 
   // Models dir + catalog degradation (REQ-basalt-011/012/014)
   const [modelsDirInfo, setModelsDirInfo] = useState<ModelsDirInfo | null>(null);
@@ -434,6 +511,7 @@ function App() {
   const configLoadedRequestRef = useRef("");
   const configLoadSeqRef = useRef(0);
   const statusSeqRef = useRef(0);
+  const statusAppliedSeqRef = useRef(0);
 
   // Snapshot for dirty check (F-4.3)
   const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsValues | null>(null);
@@ -445,7 +523,8 @@ function App() {
       invoke<TunnelState>("get_tunnel_state"),
       invoke<ServerInfo>("get_server_info"),
     ]);
-    if (seq !== statusSeqRef.current) return;
+    if (!shouldApplyStatusSeq(seq, statusAppliedSeqRef.current)) return;
+    statusAppliedSeqRef.current = seq;
     if (tunnelResult.status === "fulfilled") {
       setTunnelState(parseTunnelState(tunnelResult.value));
     } else {
@@ -1094,53 +1173,55 @@ function App() {
     requestAnimationFrame(() => logsButtonRef.current?.focus());
   }, []);
 
-  useEffect(() => {
-    if (!logsOpen) return;
-    const dialog = logsDialogRef.current;
-    const getFocusable = () => {
-      if (!dialog) return [] as HTMLElement[];
-      return Array.from(
-        dialog.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      );
-    };
-    const raf = requestAnimationFrame(() => {
-      const list = getFocusable();
-      (list[0] ?? dialog)?.focus();
-    });
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        closeLogsDrawer();
-        return;
-      }
-      if (e.key !== "Tab") return;
-      const list = getFocusable();
-      if (list.length === 0) {
-        e.preventDefault();
-        dialog?.focus();
-        return;
-      }
-      const first = list[0];
-      const last = list[list.length - 1];
-      const active = document.activeElement;
-      if (e.shiftKey) {
-        if (active === first || !dialog?.contains(active)) {
-          e.preventDefault();
-          last.focus();
+  useModalFocusTrap(logsOpen, logsDialogRef, closeLogsDrawer);
+
+  const openBugReport = () => {
+    setBugError(null);
+    setBugResult(null);
+    setBugCopied(null);
+    setBugOpen(true);
+  };
+
+  const closeBugReport = useCallback(() => {
+    setBugOpen(false);
+    requestAnimationFrame(() => bugButtonRef.current?.focus());
+  }, []);
+
+  useModalFocusTrap(bugOpen, bugDialogRef, closeBugReport);
+
+  const submitBugReport = async () => {
+    setBugBusy(true);
+    setBugError(null);
+    setBugResult(null);
+    setBugCopied(null);
+    try {
+      const res = await invoke<BugReportResult>("submit_bug_report", { comment: bugComment });
+      if (res.mode === "browser") {
+        try {
+          await navigator.clipboard.writeText(res.markdown);
+          setBugCopied(true);
+        } catch {
+          setBugCopied(false);
         }
-      } else if (active === last || !dialog?.contains(active)) {
-        e.preventDefault();
-        first.focus();
       }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      cancelAnimationFrame(raf);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [logsOpen, closeLogsDrawer]);
+      setBugResult(res);
+      setBugComment("");
+    } catch (error) {
+      setBugError(humanError(error, "Не удалось отправить багрепорт"));
+    } finally {
+      setBugBusy(false);
+    }
+  };
+
+  const copyBugLink = async () => {
+    if (!bugResult) return;
+    try {
+      await navigator.clipboard.writeText(bugResult.github_url);
+      showEvent("Ссылка на issue скопирована");
+    } catch {
+      showEvent("Не удалось скопировать ссылку");
+    }
+  };
 
   const handleLogScroll = () => {
     const el = logContainerRef.current;
@@ -2722,7 +2803,7 @@ function App() {
                         <div className="flex flex-col gap-1">
                           <div className="flex items-center gap-1">
                             <span className="text-sm text-muted">PATH-префикс для запуска (basalt_env_path)</span>
-                            <Tooltip content="Каталоги добавляются в начало PATH при запуске и перезапуске. Несколько путей разделяйте разделителем ОС. Сюда каталог nvidia cu13 (cublasLt64_13.dll и прочие DLL): скрипт владельца его подставляет, без него basalt.exe падает при старте.">
+                            <Tooltip content="Каталоги добавляются в начало PATH при запуске и перезапуске. Несколько путей разделяйте разделителем ОС. Сюда каталог nvidia cu13 (cublas64_13.dll, cublasLt64_13.dll и прочие DLL): на Windows это <папка basalt>\.venv\Lib\site-packages\nvidia\cu13\bin\x86_64; скрипт владельца его подставляет, без него basalt.exe падает при старте.">
                               <Button variant="ghost" size="icon" aria-label="Подсказка: PATH-префикс" className="h-6 w-6">
                                 <Info className="h-3 w-3" aria-hidden="true" />
                               </Button>
@@ -2733,8 +2814,11 @@ function App() {
                               type="text"
                               aria-label="PATH-префикс для запуска"
                               value={settings.basalt_env_path || ""}
-                              onChange={(e) => setSettings({ ...settings, basalt_env_path: e.target.value })}
-                              placeholder={isWindowsHost ? "C:\\venv\\nvidia\\cu13\\bin\\x86_64" : "/opt/venv/bin"}
+                              onChange={(e) => {
+                                setEnvPathNote(null);
+                                setSettings({ ...settings, basalt_env_path: e.target.value });
+                              }}
+                              placeholder={isWindowsHost ? "C:\\basalt\\.venv\\Lib\\site-packages\\nvidia\\cu13\\bin\\x86_64" : "/opt/venv/bin"}
                               disabled={!settingsLoaded}
                               className="flex-1"
                             />
@@ -2746,15 +2830,30 @@ function App() {
                               onClick={async () => {
                                 const { open } = await import("@tauri-apps/plugin-dialog");
                                 const dir = await open({ directory: true });
-                                if (dir) setSettings({ ...settings, basalt_env_path: dir as string });
+                                if (!dir) return;
+                                try {
+                                  const res = await invoke<{ resolved: string | null }>("resolve_env_path_dir", { dir: dir as string });
+                                  if (res.resolved) {
+                                    setSettings((s) => ({ ...s, basalt_env_path: res.resolved as string }));
+                                    setEnvPathNote(`Найдено: ${res.resolved}`);
+                                  } else {
+                                    setSettings((s) => ({ ...s, basalt_env_path: dir as string }));
+                                    setEnvPathNote("В выбранной папке не найден полный nvidia cu13 (cublas64_13.dll и cublasLt64_13.dll). Выберите папку basalt, .venv или сам каталог x86_64.");
+                                  }
+                                } catch (err) {
+                                  setEnvPathNote(humanError(err, "Не удалось разобрать папку"));
+                                }
                               }}
                             >
                               <FolderOpen className="h-4 w-4" aria-hidden="true" />
                             </Button>
                           </div>
                           <p className="text-xs text-muted">
-                            Разделитель путей: {isWindowsHost ? ";" : ":"}. Пример: {isWindowsHost ? "C:\\venv\\nvidia\\cu13\\bin\\x86_64" : "/opt/venv/bin"}.
+                            Разделитель путей: {isWindowsHost ? ";" : ":"}. Можно выбрать любую папку (basalt, .venv, nvidia, x86_64): приложение само найдёт внутри nvidia cu13. Пример: {isWindowsHost ? "C:\\basalt\\.venv\\Lib\\site-packages\\nvidia\\cu13\\bin\\x86_64" : "/opt/venv/bin"}.
                           </p>
+                          {envPathNote && (
+                            <p className="text-xs text-muted break-words" role="status">{envPathNote}</p>
+                          )}
                         </div>
                         <div className="flex flex-col gap-1">
                           <div className="flex items-center gap-1">
@@ -2876,17 +2975,28 @@ function App() {
         {displayedModel && (
           <span className="min-w-0 break-all">Модель: {modelStem(displayedModel)}</span>
         )}
-        <Button
-          ref={logsButtonRef}
-          variant="ghost"
-          size="sm"
-          className="ml-auto"
-          aria-expanded={logsOpen}
-          aria-controls="logs-drawer"
-          onClick={openLogsDrawer}
-        >
-          Логи
-        </Button>
+        <div className="ml-auto flex items-center gap-2">
+          <Button
+            ref={logsButtonRef}
+            variant="ghost"
+            size="sm"
+            aria-expanded={logsOpen}
+            aria-controls="logs-drawer"
+            onClick={openLogsDrawer}
+          >
+            Логи
+          </Button>
+          <Button
+            ref={bugButtonRef}
+            variant="ghost"
+            size="sm"
+            aria-expanded={bugOpen}
+            aria-controls="bugreport-drawer"
+            onClick={openBugReport}
+          >
+            Багрепорт
+          </Button>
+        </div>
       </footer>
 
       {logsOpen && (
@@ -2963,6 +3073,101 @@ function App() {
                 ))}
               </div>
             ) : null}
+          </div>
+        </div>
+      )}
+      {bugOpen && (
+        <div
+          className="fixed inset-0 z-[70] flex justify-end bg-[var(--color-surface-overlay)]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeBugReport();
+          }}
+        >
+          <div
+            ref={bugDialogRef}
+            id="bugreport-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="bugreport-title"
+            tabIndex={-1}
+            className="flex h-full w-full max-w-xl flex-col gap-3 overflow-y-auto border-l border-edge bg-card p-card shadow-[var(--shadow-xl)]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 id="bugreport-title" className="text-lg font-semibold">Багрепорт</h2>
+              <Button variant="ghost" size="icon" aria-label="Закрыть багрепорт" onClick={closeBugReport}>
+                <X className="h-4 w-4" aria-hidden="true" />
+              </Button>
+            </div>
+            <p className="text-sm text-muted">
+              Отправляет логи, настройки и статус Basalt и туннеля в GitHub Issues проекта (API-ключи и токены вырезаются). При ошибках запуска, падениях и исчерпании автоперезапуска такой отчёт уходит автоматически в фоне; эта кнопка нужна для ручного отчёта с комментарием. Полный отчёт сохраняется в файл.
+            </p>
+            <div className="flex flex-col gap-1">
+              <label htmlFor="bugreport-comment" className="text-sm font-medium text-ink">
+                Что случилось
+              </label>
+              <textarea
+                id="bugreport-comment"
+                rows={4}
+                value={bugComment}
+                onChange={(e) => setBugComment(e.target.value)}
+                disabled={bugBusy}
+                placeholder="Например: Basalt не стартует, ошибка про DLL..."
+                className="min-w-0 w-full resize-y rounded-md border border-edge bg-card px-3 py-2 text-sm text-ink placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-accent focus:ring-offset-2 focus:ring-offset-page"
+              />
+              <p className="text-xs text-muted">
+                Необязательно. Не вставляйте пароли и ключи: они всё равно будут вырезаны.
+              </p>
+            </div>
+            {bugError && (
+              <p role="alert" className="text-sm text-error break-words">{bugError}</p>
+            )}
+            <Button onClick={() => void submitBugReport()} disabled={bugBusy} aria-busy={bugBusy}>
+              {bugBusy ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Send className="h-4 w-4" aria-hidden="true" />
+              )}
+              {bugBusy ? "Отправка..." : "Отправить багрепорт"}
+            </Button>
+            {bugResult && (
+              <div role="status" className="flex flex-col gap-2 rounded-md border border-edge bg-sunken p-card text-sm">
+                <p className="text-ink">
+                  {bugResult.mode === "issue"
+                    ? "Issue создан в GitHub."
+                    : bugResult.opened
+                      ? "Открыт GitHub с описанием: проверьте вкладку браузера и нажмите Submit new issue."
+                      : "Браузер открыть не удалось. Скопируйте ссылку и откройте сами."}
+                </p>
+                {bugResult.mode === "browser" && bugCopied !== null && (
+                  <p className={`text-xs break-words ${bugCopied ? "text-muted" : "text-error"}`}>
+                    {bugCopied
+                      ? "Полный отчёт скопирован в буфер обмена."
+                      : "Не удалось скопировать полный отчёт в буфер."}
+                  </p>
+                )}
+                {bugResult.open_error && !bugResult.opened && (
+                  <p role="alert" className="text-xs text-error break-words">{bugResult.open_error}</p>
+                )}
+                <p className="font-mono text-xs text-muted break-all">
+                  {bugResult.mode === "issue"
+                    ? bugResult.github_url
+                    : "https://github.com/mytab0r/basalt-manager/issues/new"}
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button variant="secondary" size="sm" onClick={() => void copyBugLink()}>
+                    Копировать ссылку
+                  </Button>
+                </div>
+                {bugResult.file && (
+                  <p className="font-mono text-xs text-muted break-all">Файл: {bugResult.file}</p>
+                )}
+                {bugResult.file_error && (
+                  <p role="alert" className="text-xs text-error break-words">
+                    Файл не сохранён: {bugResult.file_error}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}

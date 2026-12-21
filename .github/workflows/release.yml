@@ -65,6 +65,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+          BASALT_REPORT_URL: ${{ vars.BASALT_REPORT_URL }}
+          BASALT_REPORT_KEY: ${{ vars.BASALT_REPORT_KEY }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'Basalt Manager ${{ github.ref_name }}'

@@ -181,6 +181,11 @@ export function formatServerState(info: ServerInfo): string {
   }
 }
 
+// Discard a status response only if a newer sequence already applied.
+export function shouldApplyStatusSeq(seq: number, appliedSeq: number): boolean {
+  return seq >= appliedSeq;
+}
+
 export function serverHealth(info: ServerInfo): "online" | "offline" | null {
   if (info.state === "stopped") return null;
   if (info.state === "offline") return "offline";
