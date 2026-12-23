@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Listbox } from "@/components/ui/listbox";
 import { Tooltip } from "@/components/ui/tooltip";
+import { humanError } from "@/lib/utils";
 import {
   parseTunnelState,
   parseTunnelList,
@@ -213,26 +214,6 @@ function formatBytes(bytes: number): string {
   const sizes = ["B", "KB", "MB", "GB"];
   const i = Math.floor(Math.log(Math.max(bytes, 1)) / Math.log(k));
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[Math.min(i, sizes.length - 1)]}`;
-}
-
-// Human error messages (F-9.2): map invoke/network/parse errors to readable Russian text
-function humanError(error: unknown, context: string): string {
-  const msg = error instanceof Error ? error.message : String(error);
-  const lower = msg.toLowerCase();
-
-  if (lower.includes("failed to fetch") || lower.includes("network") || lower.includes("econnrefused")) {
-    return `${context}: не удалось подключиться к серверу. Проверьте интернет или попробуйте позже.`;
-  }
-  if (lower.includes("json") || lower.includes("parse") || lower.includes("serde")) {
-    return `${context}: сервер вернул неверный ответ. Попробуйте позже.`;
-  }
-  if (lower.includes("typeerror") || lower.includes("invoke")) {
-    return `${context}: произошла ошибка приложения. Попробуйте ещё раз или перезапустите приложение.`;
-  }
-  if (msg.length < 80 && !lower.includes("at ") && !lower.includes("error:")) {
-    return `${context}: ${msg}`;
-  }
-  return `${context}: произошла неожиданная ошибка. Попробуйте ещё раз.`;
 }
 
 function maskSecret(v: string): string {
