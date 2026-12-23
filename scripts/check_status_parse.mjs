@@ -3,6 +3,7 @@ import {
   parseBasaltStatus,
   parseTunnelStatus,
   parseTunnelState,
+  parseTunnelList,
   parseServerInfo,
   deriveTunnelUi,
   deriveServerUi,
@@ -143,6 +144,42 @@ assert.equal(stoppedUi.label, "Остановлен");
 const legacyStarting = deriveTunnelUi({ status: "starting" }, false);
 assert.equal(legacyStarting.starting, true);
 assert.equal(legacyStarting.label, "Подключение...");
+
+
+// Tunnel manager list parser.
+assert.deepEqual(parseTunnelList(null), { tunnels: [] });
+assert.deepEqual(
+  parseTunnelList({
+    scan_error: "ps failed",
+    tunnels: [
+      {
+        id: 0, managed: true, adopted: false, state: "running", pid: 11, uptime_secs: 9,
+        attempts: 0, delay_secs: 10, host: "h", ssh_port: 22, remote_spec: "127.0.0.1:8090:127.0.0.1:22",
+        keepalive_secs: 15,
+      },
+      { id: 7, managed: true, adopted: true, state: "restarting", pid: 12, attempts: 1 },
+      { id: null, managed: false, adopted: false, state: "running", pid: 13, remote_spec: "127.0.0.1:9090:127.0.0.1:22" },
+    ],
+  }),
+  {
+    tunnels: [
+      {
+        state: "running", pid: 11, uptime_secs: 9, attempts: 0, delay_secs: 10, id: 0,
+        managed: true, adopted: false, host: "h", ssh_port: 22,
+        remote_spec: "127.0.0.1:8090:127.0.0.1:22", keepalive_secs: 15,
+      },
+      {
+        state: "restarting", pid: 12, uptime_secs: 0, attempts: 1, delay_secs: 0, id: 7,
+        managed: true, adopted: true,
+      },
+      {
+        state: "running", pid: 13, uptime_secs: 0, attempts: 0, delay_secs: 0, id: null,
+        managed: false, adopted: false, remote_spec: "127.0.0.1:9090:127.0.0.1:22",
+      },
+    ],
+    scanError: "ps failed",
+  },
+);
 
 // Server labels: online/external/offline/stopped.
 const runningServer = {

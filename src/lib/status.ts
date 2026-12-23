@@ -32,6 +32,21 @@ export interface TunnelState {
   last_error?: string;
 }
 
+export interface ListedTunnel extends TunnelState {
+  id: number | null;
+  managed: boolean;
+  adopted: boolean;
+  host?: string;
+  ssh_port?: number;
+  remote_spec?: string;
+  keepalive_secs?: number;
+}
+
+export interface TunnelList {
+  tunnels: ListedTunnel[];
+  scanError?: string;
+}
+
 export type ServerStateName = "running" | "external" | "offline" | "stopped";
 
 export interface ServerInfo {
@@ -108,6 +123,36 @@ export function parseTunnelState(payload: unknown): TunnelState {
     delay_secs: numberOr(o?.delay_secs, 0),
     ...(next !== undefined ? { next_retry_in_secs: next } : {}),
     ...(lastError !== undefined ? { last_error: lastError } : {}),
+  };
+}
+
+export function parseTunnelList(payload: unknown): TunnelList {
+  const o = eventObject(payload);
+  const rawTunnels = Array.isArray(o?.tunnels) ? o.tunnels : [];
+  const tunnels = rawTunnels.map((item): ListedTunnel => {
+    const src = eventObject(item);
+    const base = parseTunnelState(item);
+    const rawId = src?.id;
+    const id = typeof rawId === "number" && Number.isFinite(rawId) ? rawId : null;
+    const host = optionalString(src?.host);
+    const remote = optionalString(src?.remote_spec);
+    const sshPort = optionalNumber(src?.ssh_port);
+    const keepalive = optionalNumber(src?.keepalive_secs);
+    return {
+      ...base,
+      id,
+      managed: boolOr(src?.managed, false),
+      adopted: boolOr(src?.adopted, false),
+      ...(host !== undefined ? { host } : {}),
+      ...(sshPort !== undefined ? { ssh_port: sshPort } : {}),
+      ...(remote !== undefined ? { remote_spec: remote } : {}),
+      ...(keepalive !== undefined ? { keepalive_secs: keepalive } : {}),
+    };
+  });
+  const scanError = optionalString(o?.scan_error);
+  return {
+    tunnels,
+    ...(scanError !== undefined ? { scanError } : {}),
   };
 }
 

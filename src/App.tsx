@@ -8,6 +8,7 @@ import { Listbox } from "@/components/ui/listbox";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
   parseTunnelState,
+  parseTunnelList,
   parseServerInfo,
   deriveTunnelUi,
   deriveServerUi,
@@ -15,9 +16,11 @@ import {
   shouldApplyStatusSeq,
   formatTunnelRestarting,
   formatTunnelRestartFailed,
+  formatTunnelState,
   DEFAULT_TUNNEL_STATE,
   DEFAULT_SERVER_INFO,
   type TunnelState,
+  type ListedTunnel,
   type ServerInfo,
 } from "@/lib/status";
 import {
@@ -361,6 +364,9 @@ function App() {
   const [tab, setTab] = useState<Tab>("server");
   const [serverInfo, setServerInfo] = useState<ServerInfo>(DEFAULT_SERVER_INFO);
   const [tunnelState, setTunnelState] = useState<TunnelState>(DEFAULT_TUNNEL_STATE);
+  const [tunnelList, setTunnelList] = useState<ListedTunnel[] | null>(null);
+  const [tunnelScanError, setTunnelScanError] = useState<string | null>(null);
+  const [tunnelListError, setTunnelListError] = useState<string | null>(null);
   const [serverInfoLoaded, setServerInfoLoaded] = useState(false);
   const [pollError, setPollError] = useState<string | null>(null);
   const [tunnelStarting, setTunnelStarting] = useState(false);
@@ -372,6 +378,8 @@ function App() {
   const [busyTunnelStart, setBusyTunnelStart] = useState(false);
   const pendingTunnelStopRef = useRef(false);
   const [busyTunnelStop, setBusyTunnelStop] = useState(false);
+  const [busyAdoptPid, setBusyAdoptPid] = useState<number | null>(null);
+  const [busyManagedId, setBusyManagedId] = useState<number | null>(null);
   const [busySearch, setBusySearch] = useState(false);
   const [busyDownloadId, setBusyDownloadId] = useState<string | null>(null);
   const [busySave, setBusySave] = useState(false);
@@ -519,9 +527,10 @@ function App() {
   const refreshStatuses = useCallback(async () => {
     const seq = ++statusSeqRef.current;
     let failed = false;
-    const [tunnelResult, serverResult] = await Promise.allSettled([
+    const [tunnelResult, serverResult, tunnelListResult] = await Promise.allSettled([
       invoke<TunnelState>("get_tunnel_state"),
       invoke<ServerInfo>("get_server_info"),
+      invoke<unknown>("list_tunnels"),
     ]);
     if (!shouldApplyStatusSeq(seq, statusAppliedSeqRef.current)) return;
     statusAppliedSeqRef.current = seq;
@@ -529,6 +538,15 @@ function App() {
       setTunnelState(parseTunnelState(tunnelResult.value));
     } else {
       failed = true;
+    }
+    if (tunnelListResult.status === "fulfilled") {
+      const parsed = parseTunnelList(tunnelListResult.value);
+      setTunnelList(parsed.tunnels);
+      setTunnelScanError(parsed.scanError ?? null);
+      setTunnelListError(null);
+    } else {
+      failed = true;
+      setTunnelListError("Не удалось обновить список туннелей.");
     }
     let health: "online" | "offline" | null = null;
     if (serverResult.status === "fulfilled") {
@@ -1045,6 +1063,32 @@ function App() {
     await stopTunnelNow();
   };
 
+  const runAdoptTunnel = async (pid: number) => {
+    setBusyAdoptPid(pid);
+    try {
+      const result = await invoke<string>("adopt_tunnel", { pid });
+      showEvent(result);
+    } catch (error) {
+      showEvent(humanError(error, "Не удалось взять туннель под управление"));
+    } finally {
+      setBusyAdoptPid(null);
+      void refreshStatuses();
+    }
+  };
+
+  const runManagedTunnelStop = async (id: number) => {
+    setBusyManagedId(id);
+    try {
+      const result = await invoke<string>("stop_managed_tunnel", { id });
+      showEvent(result);
+    } catch (error) {
+      showEvent(humanError(error, "Не удалось остановить туннель"));
+    } finally {
+      setBusyManagedId(null);
+      void refreshStatuses();
+    }
+  };
+
   const handleSearch = async () => {
     if (!searchQuery.trim()) {
       setSearchResults(null);
@@ -1395,7 +1439,10 @@ function App() {
   const manualKeyInArgs = /(^|\s)--api-key(?:=|\s)/i.test(settings.basalt_extra_args || "");
   const serverUi = deriveServerUi(serverInfo);
   const tunnelUi = deriveTunnelUi(tunnelState, tunnelStarting);
-  const tunnelActive = tunnelUi.active;
+  const tunnelEntries = tunnelList ?? [];
+  const activeTunnelCount = tunnelEntries.filter(
+    (t) => t.state === "running" || t.state === "starting" || t.state === "restarting",
+  ).length;
   const displayedModel = serverInfo.selected_model ?? selectedModel;
   const healthUrl = serverUi.url || settings.basalt_url?.trim() || "http://127.0.0.1:8080/health";
   const logsHint = serverInfoLoaded ? serverUi.logsHint : null;
@@ -1407,11 +1454,19 @@ function App() {
     return <Badge variant="danger">Не отвечает</Badge>;
   };
 
-  const tunnelBadge = () => {
-    if (tunnelUi.starting) return <Badge variant="warning">Подключение...</Badge>;
-    if (tunnelUi.running) return <Badge variant="success">Активен</Badge>;
-    if (tunnelUi.restarting) return <Badge variant="warning">Перезапускается</Badge>;
-    if (tunnelUi.failed) return <Badge variant="danger">Ошибка</Badge>;
+  const tunnelEntryState = (entry: ListedTunnel) =>
+    entry.id === 0 && tunnelStarting ? "starting" : entry.state;
+  const tunnelEntryActive = (entry: ListedTunnel) => {
+    const state = tunnelEntryState(entry);
+    return state === "starting" || state === "running" || state === "restarting";
+  };
+  const tunnelEntryBadge = (entry: ListedTunnel) => {
+    if (!entry.managed) return <Badge variant="warning">Внешний</Badge>;
+    const state = tunnelEntryState(entry);
+    if (state === "starting") return <Badge variant="warning">Подключение...</Badge>;
+    if (state === "running") return <Badge variant="success">Активен</Badge>;
+    if (state === "restarting") return <Badge variant="warning">Перезапускается</Badge>;
+    if (state === "failed") return <Badge variant="danger">Ошибка</Badge>;
     return <Badge variant="neutral">Не запущен</Badge>;
   };
 
@@ -1893,89 +1948,190 @@ function App() {
               )}
             </section>
 
-            {/* Tunnel card: quieter (F-2.0) */}
-            <section className="rounded-card border border-edge bg-card p-card flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-2">
+            {/* Tunnel manager: managed entries plus externally started ssh tunnels */}
+            <section className="rounded-card border border-edge bg-card p-card flex flex-col gap-3" aria-label="Туннели">
+              <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <h2 className="font-medium">Туннель</h2>
-                  <p className="text-sm text-muted break-words">{tunnelUi.label}</p>
-                  {tunnelUi.restarting && (
-                    <p className="text-xs text-muted">
-                      Попытка: {tunnelUi.attempts}, следующая через: {tunnelUi.nextRetryInSecs ?? tunnelUi.delaySecs} с
-                    </p>
-                  )}
-                  {tunnelUi.lastError && tunnelUi.state !== "failed" && (
-                    <p className="text-sm text-error break-words">Ошибка: {tunnelUi.lastError}</p>
-                  )}
+                  <h2 className="font-medium">Туннели</h2>
+                  <p className="text-sm text-muted break-words">
+                    Управляемые и найденные reverse SSH туннели.
+                  </p>
                 </div>
-                {tunnelBadge()}
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Обновить список туннелей"
+                  onClick={() => void refreshStatuses()}
+                >
+                  <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                </Button>
               </div>
 
-              {tunnelUi.starting ? (
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    onClick={runTunnelStart}
-                    disabled={busyTunnelStart || !tunnel.ssh_host || tunnelUi.starting}
-                    className="flex-1"
-                    aria-busy={busyTunnelStart || tunnelUi.starting}
-                  >
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    Подключение...
-                  </Button>
-                  <Button
-                    onClick={runTunnelStop}
-                    disabled={busyTunnelStop}
-                    variant="destructive"
-                    className="flex-1"
-                    aria-busy={busyTunnelStop}
-                  >
-                    {busyTunnelStop ? (
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Square className="h-4 w-4" aria-hidden="true" />
-                    )}
-                    {busyTunnelStop ? "Остановка..." : "Остановить"}
-                  </Button>
-                </div>
-              ) : tunnelActive ? (
-                <Button
-                  onClick={runTunnelStop}
-                  disabled={busyTunnelStop}
-                  variant="destructive"
-                  className="w-full"
-                  aria-busy={busyTunnelStop}
-                >
-                  {busyTunnelStop ? (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Square className="h-4 w-4" aria-hidden="true" />
-                  )}
-                  {busyTunnelStop ? "Остановка..." : "Остановить"}
-                </Button>
-              ) : (
-                <Button
-                  onClick={runTunnelStart}
-                  disabled={busyTunnelStart || !tunnel.ssh_host}
-                  className="w-full"
-                  aria-busy={busyTunnelStart}
-                  aria-describedby={!tunnel.ssh_host ? "tunnel-no-host-hint" : undefined}
-                >
-                  {busyTunnelStart ? (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Play className="h-4 w-4" aria-hidden="true" />
-                  )}
-                  {busyTunnelStart ? "Подключение..." : "Запустить"}
-                </Button>
+              {tunnelListError && (
+                <p className="text-sm text-error break-words" role="alert">{tunnelListError}</p>
               )}
-              {!tunnelActive && !tunnel.ssh_host && (
-                <p id="tunnel-no-host-hint" className="text-sm text-muted">
-                  SSH-хост не настроен. Укажите его во вкладке «Настройки».
+              {tunnelScanError && (
+                <p className="text-xs text-muted break-words">
+                  Внешние туннели не просканированы: {tunnelScanError}
                 </p>
               )}
-              {!tunnelActive && tunnel.ssh_host && (
-                <p className="text-sm text-muted">
-                  Приложение видит только туннели, запущенные им. Ваш внешний туннель (через скрипт) здесь не отображается.
+              {tunnelList === null && !tunnelListError && (
+                <p className="text-sm text-muted">Сканирую туннели...</p>
+              )}
+
+              {tunnelEntries.length > 0 && (
+                <ul className="flex flex-col gap-3" aria-label="Список туннелей">
+                  {tunnelEntries.map((entry) => {
+                    const entryId = entry.id;
+                    const pid = entry.pid;
+                    const state = tunnelEntryState(entry);
+                    const active = tunnelEntryActive(entry);
+                    const key = entry.managed
+                      ? `managed-${entryId ?? "unknown"}`
+                      : `external-${pid ?? "unknown"}`;
+                    const hostLine = [
+                      entry.host,
+                      entry.ssh_port ? `порт ${entry.ssh_port}` : null,
+                      entry.keepalive_secs !== undefined ? `keepalive ${entry.keepalive_secs} с` : null,
+                    ].filter(Boolean).join(", ");
+                    return (
+                      <li key={key} className="rounded-md border border-edge p-3 flex flex-col gap-3">
+                        <div className="min-w-0 flex flex-col gap-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-sm font-medium">
+                              {entry.managed
+                                ? entryId === 0
+                                  ? "Настроенный туннель"
+                                  : "Взятый под управление"
+                                : "Внешний процесс"}
+                            </h3>
+                            {tunnelEntryBadge(entry)}
+                          </div>
+                          <p className="text-sm text-muted break-words">
+                            {entry.remote_spec ?? tunnel.remote_spec ?? "Remote spec не указан"}
+                          </p>
+                          {hostLine && (
+                            <p className="text-xs text-muted break-all">{hostLine}</p>
+                          )}
+                          <p className="text-sm break-words">
+                            {formatTunnelState(entry, entryId === 0 && tunnelStarting)}
+                          </p>
+                          {state === "restarting" && (
+                            <p className="text-xs text-muted">
+                              Попытка: {entry.attempts}, следующая через: {entry.next_retry_in_secs ?? entry.delay_secs} с
+                            </p>
+                          )}
+                          {entry.last_error && state !== "failed" && (
+                            <p className="text-sm text-error break-words">Ошибка: {entry.last_error}</p>
+                          )}
+                        </div>
+
+                        {entry.managed && entryId === 0 ? (
+                          state === "starting" ? (
+                            <div className="flex flex-wrap gap-2">
+                              <Button
+                                onClick={runTunnelStart}
+                                disabled={busyTunnelStart || !tunnel.ssh_host || state === "starting"}
+                                className="flex-1"
+                                aria-busy={busyTunnelStart || state === "starting"}
+                              >
+                                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                                Подключение...
+                              </Button>
+                              <Button
+                                onClick={runTunnelStop}
+                                disabled={busyTunnelStop}
+                                variant="destructive"
+                                className="flex-1"
+                                aria-busy={busyTunnelStop}
+                              >
+                                {busyTunnelStop ? (
+                                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Square className="h-4 w-4" aria-hidden="true" />
+                                )}
+                                {busyTunnelStop ? "Остановка..." : "Остановить"}
+                              </Button>
+                            </div>
+                          ) : active ? (
+                            <Button
+                              onClick={runTunnelStop}
+                              disabled={busyTunnelStop}
+                              variant="destructive"
+                              className="w-full"
+                              aria-busy={busyTunnelStop}
+                            >
+                              {busyTunnelStop ? (
+                                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Square className="h-4 w-4" aria-hidden="true" />
+                              )}
+                              {busyTunnelStop ? "Остановка..." : "Остановить"}
+                            </Button>
+                          ) : (
+                            <Button
+                              onClick={runTunnelStart}
+                              disabled={busyTunnelStart || !tunnel.ssh_host}
+                              className="w-full"
+                              aria-busy={busyTunnelStart}
+                              aria-describedby={!tunnel.ssh_host ? "tunnel-no-host-hint" : undefined}
+                            >
+                              {busyTunnelStart ? (
+                                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Play className="h-4 w-4" aria-hidden="true" />
+                              )}
+                              {busyTunnelStart ? "Подключение..." : "Запустить"}
+                            </Button>
+                          )
+                        ) : entry.managed && entryId !== null ? (
+                          <Button
+                            onClick={() => void runManagedTunnelStop(entryId)}
+                            disabled={busyManagedId === entryId}
+                            variant={active ? "destructive" : "secondary"}
+                            className="w-full"
+                            aria-busy={busyManagedId === entryId}
+                          >
+                            {busyManagedId === entryId ? (
+                              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                            ) : active ? (
+                              <Square className="h-4 w-4" aria-hidden="true" />
+                            ) : (
+                              <X className="h-4 w-4" aria-hidden="true" />
+                            )}
+                            {busyManagedId === entryId
+                              ? "Остановка..."
+                              : active
+                                ? "Остановить"
+                                : "Убрать"}
+                          </Button>
+                        ) : (
+                          <Button
+                            onClick={() => {
+                              if (pid !== undefined) void runAdoptTunnel(pid);
+                            }}
+                            disabled={busyAdoptPid === pid || pid === undefined}
+                            variant="secondary"
+                            className="w-full"
+                            aria-busy={busyAdoptPid === pid}
+                          >
+                            {busyAdoptPid === pid ? (
+                              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Download className="h-4 w-4" aria-hidden="true" />
+                            )}
+                            {busyAdoptPid === pid ? "Беру под управление..." : "Взять под управление"}
+                          </Button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+
+              {!tunnelUi.active && !tunnel.ssh_host && (
+                <p id="tunnel-no-host-hint" className="text-sm text-muted">
+                  SSH-хост не настроен. Укажите его во вкладке «Настройки».
                 </p>
               )}
             </section>
@@ -2970,7 +3126,7 @@ function App() {
           Basalt: {serverUi.label}
         </span>
         <span className="min-w-0 break-words">
-          Туннель: {tunnelUi.label}
+          Туннели: {tunnelList === null ? tunnelUi.label : `активных ${activeTunnelCount} из ${tunnelList.length}`}
         </span>
         {displayedModel && (
           <span className="min-w-0 break-all">Модель: {modelStem(displayedModel)}</span>

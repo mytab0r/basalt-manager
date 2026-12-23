@@ -49,6 +49,7 @@ pub fn run() {
     let config_path = config_path().unwrap_or_else(|_| PathBuf::from("config.json"));
     let secret_path = secret_path_for_config(&config_path);
     let settings = SettingsStore::load(&config_path, &secret_path, &logger);
+    let tunnel = Arc::new(Mutex::new(TunnelState::default()));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -56,7 +57,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState {
             basalt: Arc::new(Mutex::new(BasaltState::default())),
-            tunnel: Arc::new(Mutex::new(TunnelState::default())),
+            tunnel: tunnel.clone(),
+            tunnels: Arc::new(Mutex::new(TunnelRegistry::default())),
             logs,
             secrets,
             settings: Arc::new(Mutex::new(settings)),
@@ -71,6 +73,9 @@ pub fn run() {
             stop_tunnel,
             get_tunnel_status,
             get_tunnel_state,
+            list_tunnels,
+            adopt_tunnel,
+            stop_managed_tunnel,
             search_models,
             get_model_info,
             download_model,
@@ -145,6 +150,19 @@ pub fn run() {
                             }
                             if let Some(mut child) = state.tunnel.lock().unwrap().child.take() {
                                 let _ = child.start_kill();
+                            }
+                            let extra: Vec<_> = state
+                                .tunnels
+                                .lock()
+                                .unwrap()
+                                .extra
+                                .iter()
+                                .map(|t| t.state.clone())
+                                .collect();
+                            for t in extra {
+                                if let Some(mut child) = t.lock().unwrap().child.take() {
+                                    let _ = child.start_kill();
+                                }
                             }
                             clear_secrets(&state.secrets);
                         }
@@ -221,6 +239,10 @@ struct TunnelState {
     last_error: Option<String>,
     /// Terminal failure: max restart attempts exhausted.
     failed: bool,
+    /// External ssh process currently owned by the manager (not a Child handle).
+    adopted_pid: Option<u32>,
+    /// True when this entry was adopted from an external process, survives respawns.
+    adopted_origin: bool,
 }
 
 /// A relaunch that dies sooner than this is a host-down flap, not a recovered
@@ -242,8 +264,18 @@ fn tunnel_next_attempt(attempts: u32, session: Duration) -> u32 {
 /// A tunnel is running only while its ssh child is alive; a dead child is
 /// cleared so it never reads as running. The supervisor owns relaunch.
 fn tunnel_running(state: &mut TunnelState) -> bool {
+    let adopted_alive = match state.adopted_pid {
+        Some(pid) => {
+            let alive = is_pid_alive(pid);
+            if !alive {
+                state.adopted_pid = None;
+            }
+            alive
+        }
+        None => false,
+    };
     if state.starting {
-        return state.child.is_some();
+        return state.child.is_some() || adopted_alive;
     }
     let alive = match state.child.as_mut() {
         Some(child) => matches!(child.try_wait(), Ok(None)),
@@ -252,7 +284,7 @@ fn tunnel_running(state: &mut TunnelState) -> bool {
     if !alive {
         state.child = None;
     }
-    alive
+    alive || adopted_alive
 }
 
 fn tunnel_session_valid(state: &TunnelState, session_id: u64) -> bool {
@@ -269,9 +301,31 @@ fn tunnel_adopt_child(state: &mut TunnelState, session_id: u64, child: Child) ->
     Ok(())
 }
 
+struct ManagedTunnel {
+    id: u64,
+    state: Arc<Mutex<TunnelState>>,
+    launch: TunnelLaunch,
+}
+
+#[derive(Default)]
+struct TunnelRegistry {
+    next_id: u64,
+    extra: Vec<ManagedTunnel>,
+}
+
+impl TunnelRegistry {
+    fn add(&mut self, state: Arc<Mutex<TunnelState>>, launch: TunnelLaunch) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        self.extra.push(ManagedTunnel { id, state, launch });
+        id
+    }
+}
+
 struct AppState {
     basalt: Arc<Mutex<BasaltState>>,
     tunnel: Arc<Mutex<TunnelState>>,
+    tunnels: Arc<Mutex<TunnelRegistry>>,
     logs: Arc<Mutex<LogBuffer>>,
     /// Shared secret list for log redaction; drain reads it live.
     secrets: Arc<RwLock<Vec<String>>>,
@@ -1122,10 +1176,14 @@ async fn tunnel_supervisor_with<F>(
             }
             let exited = match guard.child.as_mut() {
                 Some(c) => matches!(c.try_wait(), Ok(Some(_)) | Err(_)),
-                None => true,
+                None => match guard.adopted_pid {
+                    Some(pid) => !is_pid_alive(pid),
+                    None => true,
+                },
             };
             if exited {
                 guard.child = None;
+                guard.adopted_pid = None;
                 break;
             }
         }
@@ -1281,6 +1339,22 @@ async fn tunnel_supervisor_with<F>(
 
 #[tauri::command]
 async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_json::Value) -> Result<String, String> {
+    let launch = parse_tunnel_launch(&config)?;
+    {
+        let guard = state.tunnel.lock().unwrap();
+        if guard.active || guard.child.is_some() || guard.adopted_pid.is_some() {
+            return Err("Туннель уже запущен".to_string());
+        }
+    }
+    let managed = collect_managed_pids(&state);
+    if let Ok(scanned) = scan_tunnel_processes_async().await {
+        if let Some(conflict) = find_tunnel_conflict(&launch, &managed, &scanned) {
+            return Err(format!(
+                "Туннель не запущен: {} уже используется ssh процессом (PID {}). Возьмите его под управление в списке туннелей или остановите.",
+                launch.remote, conflict.pid
+            ));
+        }
+    }
     let events = Events::from_app(&app);
     start_tunnel_with(
         Arc::clone(&state.tunnel),
@@ -1457,14 +1531,7 @@ where
 
 #[tauri::command]
 async fn stop_tunnel(state: State<'_, AppState>) -> Result<String, String> {
-    let (child, was_active) = {
-        let mut guard = state.tunnel.lock().unwrap();
-        take_tunnel_for_stop(&mut guard)
-    }; // guard dropped before await
-
-    if let Some(mut child) = child {
-        let _ = child.kill().await;
-    }
+    let was_active = stop_tunnel_state(&state.tunnel, false).await?;
     if was_active {
         Ok("Туннель остановлен".to_string())
     } else {
@@ -1491,8 +1558,8 @@ fn tunnel_status_line(running: bool, active: bool, starting: bool, failed: bool,
 
 /// Clear the tunnel for Stop. Split out because the command's `State` cannot be
 /// built in tests; the supervisor exits on `active == false`.
-fn take_tunnel_for_stop(state: &mut TunnelState) -> (Option<Child>, bool) {
-    let was_active = state.active || state.child.is_some();
+fn take_tunnel_for_stop_full(state: &mut TunnelState) -> (Option<Child>, Option<u32>, bool) {
+    let was_active = state.active || state.child.is_some() || state.adopted_pid.is_some();
     state.active = false;
     state.starting = false;
     state.started_at = None;
@@ -1501,8 +1568,14 @@ fn take_tunnel_for_stop(state: &mut TunnelState) -> (Option<Child>, bool) {
     state.next_retry_at = None;
     state.last_error = None;
     state.failed = false;
+    state.adopted_origin = false;
     state.session_id = state.session_id.wrapping_add(1);
-    (state.child.take(), was_active)
+    (state.child.take(), state.adopted_pid.take(), was_active)
+}
+
+fn take_tunnel_for_stop(state: &mut TunnelState) -> (Option<Child>, bool) {
+    let (child, _pid, was_active) = take_tunnel_for_stop_full(state);
+    (child, was_active)
 }
 
 fn tunnel_status_of(state: &mut TunnelState) -> String {
@@ -1544,10 +1617,11 @@ fn tunnel_state_json(state: &mut TunnelState) -> serde_json::Value {
     } else {
         "stopped"
     };
-    let pid = state.child.as_ref().and_then(|c| c.id());
+    let pid = state.child.as_ref().and_then(|c| c.id()).or(state.adopted_pid);
     let uptime_secs = state.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
     let delay_secs = state.launch.as_ref().map(|l| l.delay_secs).unwrap_or(0);
     let next_retry_in_secs = state.next_retry_at.map(remaining_secs);
+    let launch = state.launch.as_ref();
     serde_json::json!({
         "state": name,
         "pid": pid,
@@ -1556,6 +1630,11 @@ fn tunnel_state_json(state: &mut TunnelState) -> serde_json::Value {
         "delay_secs": delay_secs,
         "next_retry_in_secs": next_retry_in_secs,
         "last_error": state.last_error.clone(),
+        "host": launch.map(|l| l.host.clone()),
+        "ssh_port": launch.map(|l| l.port),
+        "remote_spec": launch.map(|l| l.remote.clone()),
+        "keepalive_secs": launch.map(|l| l.keepalive),
+        "adopted": state.adopted_origin,
     })
 }
 
@@ -1563,6 +1642,684 @@ fn tunnel_state_json(state: &mut TunnelState) -> serde_json::Value {
 fn get_tunnel_state(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let mut tunnel = state.tunnel.lock().unwrap();
     Ok(tunnel_state_json(&mut tunnel))
+}
+
+
+// ==================== Tunnel manager: discovery and adoption ====================
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+struct TunnelProcess {
+    pid: u32,
+    host: String,
+    ssh_port: u64,
+    remote_spec: String,
+    keepalive_secs: u64,
+    uptime_secs: u64,
+}
+
+#[derive(Clone, Debug)]
+struct RawProcess {
+    pid: u32,
+    argv: Vec<String>,
+    uptime_secs: u64,
+}
+
+/// Split a Windows-style command line into argv without a shell. Quoted
+/// substrings stay together; backslash before a quote escapes it.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn split_command_line(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+    let mut started = false;
+    while let Some(c) = chars.next() {
+        match in_quote {
+            Some(q) => {
+                if c == q {
+                    in_quote = None;
+                } else if c == '\\' && chars.peek() == Some(&q) {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    cur.push(c);
+                }
+                started = true;
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    in_quote = Some(c);
+                    started = true;
+                } else if c.is_whitespace() {
+                    if started {
+                        args.push(std::mem::take(&mut cur));
+                        started = false;
+                    }
+                } else {
+                    cur.push(c);
+                    started = true;
+                }
+            }
+        }
+    }
+    if started {
+        args.push(cur);
+    }
+    args
+}
+
+fn parse_ssh_option(opt: &str, port: &mut u64, keepalive: &mut u64) -> Option<()> {
+    let lower = opt.to_ascii_lowercase();
+    if let Some(v) = lower.strip_prefix("port=") {
+        let p = v.parse::<u64>().ok()?;
+        validate_port(p).ok()?;
+        *port = p;
+    } else if let Some(v) = lower.strip_prefix("serveraliveinterval=") {
+        let k = v.parse::<u64>().ok()?;
+        if k > 3600 {
+            return None;
+        }
+        *keepalive = k;
+    }
+    Some(())
+}
+
+/// Recognise an ssh reverse-tunnel process from its argv. Only a process with
+/// a valid `-R` remote spec and destination host is reported.
+fn parse_ssh_tunnel_args(argv: &[String], uptime_secs: u64) -> Option<TunnelProcess> {
+    let exe = argv.first()?.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    if exe != "ssh" && exe != "ssh.exe" {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut port = 22u64;
+    let mut keepalive = 30u64;
+    let mut remote: Option<String> = None;
+    let mut host: Option<String> = None;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--" {
+            if host.is_none() {
+                host = argv.get(i + 1).cloned();
+            }
+            break;
+        }
+        if a == "-R" {
+            let value = argv.get(i + 1)?;
+            if let Some(prev) = &remote {
+                if prev != value {
+                    return None; // multiple forwards cannot be represented safely
+                }
+            } else {
+                remote = Some(value.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(value) = a.strip_prefix("-R") {
+            if !value.is_empty() {
+                if let Some(prev) = &remote {
+                    if prev != value {
+                        return None;
+                    }
+                } else {
+                    remote = Some(value.to_string());
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if a == "-p" {
+            let value = argv.get(i + 1)?.parse::<u64>().ok()?;
+            validate_port(value).ok()?;
+            port = value;
+            i += 2;
+            continue;
+        }
+        if let Some(value) = a.strip_prefix("-p") {
+            if !value.is_empty() {
+                let p = value.parse::<u64>().ok()?;
+                validate_port(p).ok()?;
+                port = p;
+                i += 1;
+                continue;
+            }
+        }
+        if a == "-o" {
+            let value = argv.get(i + 1)?;
+            parse_ssh_option(value, &mut port, &mut keepalive)?;
+            i += 2;
+            continue;
+        }
+        if let Some(value) = a.strip_prefix("-o") {
+            if !value.is_empty() {
+                parse_ssh_option(value, &mut port, &mut keepalive)?;
+                i += 1;
+                continue;
+            }
+        }
+        if a.starts_with('-') {
+            if matches!(
+                a.as_str(),
+                "-B" | "-b" | "-c" | "-D" | "-E" | "-e" | "-F" | "-I" | "-i" | "-J" | "-L"
+                    | "-l" | "-m" | "-O" | "-Q" | "-S" | "-W" | "-w"
+            ) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if host.is_none() {
+            host = Some(a.clone());
+        }
+        i += 1;
+    }
+    let host = host?;
+    if host.is_empty() || host.starts_with('-') {
+        return None;
+    }
+    let remote_spec = remote?;
+    validate_remote_spec(&remote_spec).ok()?;
+    Some(TunnelProcess {
+        pid: 0,
+        host,
+        ssh_port: port,
+        remote_spec,
+        keepalive_secs: keepalive,
+        uptime_secs,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn proc_start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let close = stat.rfind(')')?;
+    let after = stat.get(close + 2..)?;
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_raw_processes() -> Result<Vec<RawProcess>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let my_uid = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
+    let sys_uptime = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let entries = std::fs::read_dir("/proc").map_err(|e| format!("Не удалось прочитать /proc: {}", e))?;
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+        let Ok(pid) = name.parse::<u32>() else { continue };
+        if pid == 0 {
+            continue;
+        }
+        let path = entry.path();
+        let owner_ok = match my_uid {
+            Some(uid) => std::fs::metadata(&path).map(|m| m.uid() == uid).unwrap_or(false),
+            None => true,
+        };
+        if !owner_ok {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path.join("cmdline")) else { continue };
+        let argv: Vec<String> = bytes
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect();
+        let Some(exe) = argv.first().map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s).to_ascii_lowercase()) else { continue };
+        if exe != "ssh" && exe != "ssh.exe" {
+            continue;
+        }
+        let uptime_secs = proc_start_ticks(pid)
+            .map(|ticks| {
+                let started = ticks as f64 / 100.0;
+                (sys_uptime - started).max(0.0) as u64
+            })
+            .unwrap_or(0);
+        out.push(RawProcess { pid, argv, uptime_secs });
+    }
+    Ok(out)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn read_raw_processes() -> Result<Vec<RawProcess>, String> {
+    let mut cmd = std::process::Command::new("ps");
+    hide_console_window(&mut cmd);
+    let output = cmd
+        .args(["-axo", "pid=,command="])
+        .output()
+        .map_err(|e| format!("Не удалось запустить ps: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "ps завершился с ошибкой: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let mut out = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let trimmed = line.trim_start();
+        let Some(pid_end) = trimmed.find(char::is_whitespace) else { continue };
+        let Ok(pid) = trimmed[..pid_end].parse::<u32>() else { continue };
+        let command = trimmed[pid_end..].trim_start();
+        let argv = split_command_line(command);
+        if argv.is_empty() {
+            continue;
+        }
+        out.push(RawProcess { pid, argv, uptime_secs: 0 });
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+#[derive(Deserialize)]
+struct WinRawProcess {
+    #[serde(default)]
+    pid: u32,
+    #[serde(default)]
+    cmd: String,
+    #[serde(default)]
+    uptime_secs: u64,
+}
+
+#[cfg(windows)]
+fn read_raw_processes() -> Result<Vec<RawProcess>, String> {
+    const SCRIPT: &str = r#"$ErrorActionPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; $now=Get-Date; @(Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" | ForEach-Object { $u=0; if ($_.CreationDate) { $u=[int](($now - $_.CreationDate).TotalSeconds) }; [pscustomobject]@{ pid=[int]$_.ProcessId; cmd=[string]$_.CommandLine; uptime_secs=$u } }) | ConvertTo-Json -Compress"#;
+    let mut cmd = std::process::Command::new("powershell.exe");
+    hide_console_window(&mut cmd);
+    let output = cmd
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .output()
+        .map_err(|e| format!("Не удалось запустить PowerShell для сканирования ssh: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "PowerShell не смог просканировать ssh процессы: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let text = stdout.trim();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("Некорректный ответ сканера процессов: {}", e))?;
+    let items: Vec<&serde_json::Value> = match &value {
+        serde_json::Value::Array(a) => a.iter().collect(),
+        serde_json::Value::Object(_) => vec![&value],
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let raw: WinRawProcess = match serde_json::from_value(item.clone()) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if raw.pid == 0 || raw.cmd.trim().is_empty() {
+            continue;
+        }
+        let argv = split_command_line(&raw.cmd);
+        if argv.is_empty() {
+            continue;
+        }
+        out.push(RawProcess { pid: raw.pid, argv, uptime_secs: raw.uptime_secs });
+    }
+    Ok(out)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_raw_processes() -> Result<Vec<RawProcess>, String> {
+    Ok(Vec::new())
+}
+
+fn scan_tunnel_processes() -> Result<Vec<TunnelProcess>, String> {
+    let mut list: Vec<TunnelProcess> = read_raw_processes()?
+        .into_iter()
+        .filter_map(|raw| {
+            let mut p = parse_ssh_tunnel_args(&raw.argv, raw.uptime_secs)?;
+            p.pid = raw.pid;
+            Some(p)
+        })
+        .collect();
+    list.sort_by_key(|p| p.pid);
+    list.dedup_by_key(|p| p.pid);
+    Ok(list)
+}
+
+async fn scan_tunnel_processes_async() -> Result<Vec<TunnelProcess>, String> {
+    tokio::task::spawn_blocking(scan_tunnel_processes)
+        .await
+        .map_err(|e| format!("Сканер процессов прерван: {}", e))?
+}
+
+fn tunnel_pid_of(state: &TunnelState) -> Option<u32> {
+    state.child.as_ref().and_then(|c| c.id()).or(state.adopted_pid)
+}
+
+fn collect_managed_pids(state: &AppState) -> HashSet<u32> {
+    let mut pids = HashSet::new();
+    {
+        let primary = state.tunnel.lock().unwrap();
+        if let Some(pid) = tunnel_pid_of(&primary) {
+            pids.insert(pid);
+        }
+    }
+    let arcs: Vec<_> = state
+        .tunnels
+        .lock()
+        .unwrap()
+        .extra
+        .iter()
+        .map(|t| t.state.clone())
+        .collect();
+    for arc in arcs {
+        let guard = arc.lock().unwrap();
+        if let Some(pid) = tunnel_pid_of(&guard) {
+            pids.insert(pid);
+        }
+    }
+    pids
+}
+
+fn remote_listen_key(spec: &str) -> String {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() >= 2 {
+        format!("{}:{}", parts[0], parts[1])
+    } else {
+        spec.to_string()
+    }
+}
+
+fn find_tunnel_conflict<'a>(
+    launch: &TunnelLaunch,
+    managed_pids: &HashSet<u32>,
+    scanned: &'a [TunnelProcess],
+) -> Option<&'a TunnelProcess> {
+    let target = remote_listen_key(&launch.remote);
+    scanned
+        .iter()
+        .find(|p| !managed_pids.contains(&p.pid) && remote_listen_key(&p.remote_spec) == target)
+}
+
+fn attach_tunnel_meta(mut value: serde_json::Value, id: Option<u64>, managed: bool) -> serde_json::Value {
+    if let Some(map) = value.as_object_mut() {
+        map.insert("id".to_string(), serde_json::json!(id));
+        map.insert("managed".to_string(), serde_json::json!(managed));
+    }
+    value
+}
+
+fn fill_launch_fields(value: &mut serde_json::Value, launch: &TunnelLaunch) {
+    if let Some(map) = value.as_object_mut() {
+        if map.get("host").map_or(true, |v| v.is_null()) {
+            map.insert("host".to_string(), serde_json::json!(launch.host));
+        }
+        if map.get("ssh_port").map_or(true, |v| v.is_null()) {
+            map.insert("ssh_port".to_string(), serde_json::json!(launch.port));
+        }
+        if map.get("remote_spec").map_or(true, |v| v.is_null()) {
+            map.insert("remote_spec".to_string(), serde_json::json!(launch.remote));
+        }
+        if map.get("keepalive_secs").map_or(true, |v| v.is_null()) {
+            map.insert("keepalive_secs".to_string(), serde_json::json!(launch.keepalive));
+        }
+    }
+}
+
+fn tunnel_process_json(p: &TunnelProcess) -> serde_json::Value {
+    serde_json::json!({
+        "id": null,
+        "managed": false,
+        "adopted": false,
+        "state": "running",
+        "pid": p.pid,
+        "uptime_secs": p.uptime_secs,
+        "attempts": 0,
+        "delay_secs": 0,
+        "host": p.host,
+        "ssh_port": p.ssh_port,
+        "remote_spec": p.remote_spec,
+        "keepalive_secs": p.keepalive_secs,
+    })
+}
+
+#[cfg(unix)]
+fn send_pid_signal(pid: u32, signal: &str) -> std::io::Result<std::process::ExitStatus> {
+    let mut cmd = std::process::Command::new("kill");
+    hide_console_window(&mut cmd);
+    cmd.args([signal, &pid.to_string()]).status()
+}
+
+#[cfg(windows)]
+fn kill_pid_tree(pid: u32) -> std::io::Result<std::process::ExitStatus> {
+    let mut cmd = std::process::Command::new("taskkill");
+    hide_console_window(&mut cmd);
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"]).status()
+}
+
+/// Stop a verified external tunnel PID. Refuses if the process no longer looks
+/// like a reverse ssh tunnel, so a reused PID is never killed by mistake.
+async fn terminate_adopted_pid(pid: u32) -> Result<(), String> {
+    let scanned = scan_tunnel_processes_async().await?;
+    if !scanned.iter().any(|p| p.pid == pid) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let _ = send_pid_signal(pid, "-TERM");
+        for _ in 0..20 {
+            if !is_pid_alive(pid) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = send_pid_signal(pid, "-KILL");
+        if is_pid_alive(pid) {
+            return Err(format!("Не удалось остановить процесс PID {}", pid));
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let status = kill_pid_tree(pid)
+            .map_err(|e| format!("Не удалось остановить процесс PID {}: {}", pid, e))?;
+        if !status.success() && is_pid_alive(pid) {
+            return Err(format!("Не удалось остановить процесс PID {}", pid));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        Err("Остановка внешнего процесса не поддерживается на этой платформе".to_string())
+    }
+}
+
+async fn stop_tunnel_state(arc: &Arc<Mutex<TunnelState>>, verify_adopted: bool) -> Result<bool, String> {
+    // Invalidate the supervisor session before touching the process, otherwise
+    // its poll can see the PID gone and respawn it while Stop is still running.
+    let (child, adopted_pid, was_active) = {
+        let mut guard = arc.lock().unwrap();
+        take_tunnel_for_stop_full(&mut guard)
+    };
+    if let Some(mut child) = child {
+        let _ = child.kill().await;
+    }
+    if verify_adopted {
+        if let Some(pid) = adopted_pid {
+            terminate_adopted_pid(pid).await?;
+        }
+    }
+    Ok(was_active)
+}
+
+#[tauri::command]
+async fn list_tunnels(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let configured = {
+        let cfg = state.settings.lock().unwrap().config().clone();
+        parse_tunnel_launch(&cfg).ok()
+    };
+    let mut primary_json = {
+        let mut guard = state.tunnel.lock().unwrap();
+        tunnel_state_json(&mut guard)
+    };
+    if let Some(launch) = &configured {
+        fill_launch_fields(&mut primary_json, launch);
+    }
+    let mut managed_pids: HashSet<u32> = HashSet::new();
+    if let Some(pid) = primary_json.get("pid").and_then(|v| v.as_u64()) {
+        if pid > 0 {
+            managed_pids.insert(pid as u32);
+        }
+    }
+    let primary = attach_tunnel_meta(primary_json, Some(0), true);
+
+    let entries: Vec<(u64, Arc<Mutex<TunnelState>>, TunnelLaunch)> = state
+        .tunnels
+        .lock()
+        .unwrap()
+        .extra
+        .iter()
+        .map(|t| (t.id, t.state.clone(), t.launch.clone()))
+        .collect();
+    let mut tunnels = vec![primary];
+    for (id, arc, launch) in entries {
+        let mut value = {
+            let mut guard = arc.lock().unwrap();
+            tunnel_state_json(&mut guard)
+        };
+        fill_launch_fields(&mut value, &launch);
+        if let Some(pid) = value.get("pid").and_then(|v| v.as_u64()) {
+            if pid > 0 {
+                managed_pids.insert(pid as u32);
+            }
+        }
+        tunnels.push(attach_tunnel_meta(value, Some(id), true));
+    }
+
+    let mut scan_error: Option<String> = None;
+    match scan_tunnel_processes_async().await {
+        Ok(scanned) => {
+            for p in scanned {
+                if managed_pids.contains(&p.pid) {
+                    continue;
+                }
+                tunnels.push(tunnel_process_json(&p));
+            }
+        }
+        Err(e) => scan_error = Some(e),
+    }
+    Ok(serde_json::json!({
+        "tunnels": tunnels,
+        "scan_error": scan_error,
+    }))
+}
+
+#[tauri::command]
+async fn adopt_tunnel(app: AppHandle, state: State<'_, AppState>, pid: u32) -> Result<String, String> {
+    if pid == 0 {
+        return Err("Некорректный PID процесса".to_string());
+    }
+    if collect_managed_pids(&state).contains(&pid) {
+        return Err(format!("Процесс PID {} уже под управлением", pid));
+    }
+    let scanned = scan_tunnel_processes_async()
+        .await
+        .map_err(|e| format!("Не удалось просканировать туннели: {}", e))?;
+    let found = scanned
+        .into_iter()
+        .find(|p| p.pid == pid)
+        .ok_or_else(|| format!("Reverse SSH туннель с PID {} не найден", pid))?;
+    if !is_pid_alive(pid) {
+        return Err(format!("Процесс PID {} уже завершился", pid));
+    }
+    let (delay_secs, max_attempts) = {
+        let store = state.settings.lock().unwrap();
+        let cfg = store.config();
+        let tunnel = cfg.get("tunnel");
+        (
+            parse_u64_field(tunnel, "restart_delay_secs", 10, 1, 3600, "сек").unwrap_or(10),
+            parse_u64_field(tunnel, "restart_max_attempts", 0, 0, 1000, "попыток").unwrap_or(0),
+        )
+    };
+    let launch = TunnelLaunch {
+        host: found.host,
+        port: found.ssh_port,
+        remote: found.remote_spec,
+        keepalive: found.keepalive_secs,
+        delay_secs,
+        max_attempts,
+    };
+    let started_at = Instant::now()
+        .checked_sub(Duration::from_secs(found.uptime_secs))
+        .unwrap_or_else(Instant::now);
+    let session_id = 1u64;
+    let arc = Arc::new(Mutex::new(TunnelState {
+        active: true,
+        starting: false,
+        started_at: Some(started_at),
+        launch: Some(launch.clone()),
+        adopted_pid: Some(pid),
+        adopted_origin: true,
+        session_id,
+        ..Default::default()
+    }));
+    {
+        let mut reg = state.tunnels.lock().unwrap();
+        let duplicate = reg.extra.iter().any(|t| {
+            let guard = t.state.lock().unwrap();
+            tunnel_pid_of(&guard) == Some(pid)
+        });
+        if duplicate {
+            return Err(format!("Процесс PID {} уже под управлением", pid));
+        }
+        reg.add(arc.clone(), launch.clone());
+    }
+    let logger = state.logger();
+    logger.app(
+        "stderr",
+        format!("Туннель: взят под управление (PID {})", pid),
+    );
+    let events = Events::from_app(&app);
+    tokio::spawn(tunnel_supervisor_with(
+        arc,
+        session_id,
+        spawn_ssh,
+        launch,
+        logger,
+        events,
+        started_at,
+        None,
+        Arc::new(Mutex::new(None)),
+        Duration::from_secs(1),
+    ));
+    Ok(format!("Туннель взят под управление (PID {})", pid))
+}
+
+#[tauri::command]
+async fn stop_managed_tunnel(state: State<'_, AppState>, id: u64) -> Result<String, String> {
+    if id == 0 {
+        return Err("Основной туннель останавливается командой stop_tunnel".to_string());
+    }
+    let arc = {
+        let reg = state.tunnels.lock().unwrap();
+        reg.extra
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.state.clone())
+            .ok_or("Туннель не найден")?
+    };
+    let was_active = stop_tunnel_state(&arc, true).await?;
+    {
+        let mut reg = state.tunnels.lock().unwrap();
+        reg.extra.retain(|t| t.id != id);
+    }
+    if was_active {
+        Ok("Туннель остановлен".to_string())
+    } else {
+        Ok("Туннель убран из менеджера".to_string())
+    }
 }
 
 fn load_tray_image(name: &str) -> Result<Image<'static>, String> {
@@ -8852,5 +9609,163 @@ Host other
     }
 
 
+
+    #[test]
+    fn split_command_line_quotes_and_escapes() {
+        assert_eq!(
+            split_command_line("ssh -R 1:2:3:4 host"),
+            vec!["ssh", "-R", "1:2:3:4", "host"]
+        );
+        assert_eq!(
+            split_command_line(r#"C:\ssh.exe -o "ServerAliveInterval=15" "a b""#),
+            vec!["C:\\ssh.exe", "-o", "ServerAliveInterval=15", "a b"]
+        );
+        assert!(split_command_line("   ").is_empty());
+    }
+
+    #[test]
+    fn parse_ssh_tunnel_args_recognizes_reverse_forward() {
+        let base = vec![
+            "ssh", "-N", "-T", "-p", "2222", "-o", "ServerAliveInterval=15", "-o",
+            "ExitOnForwardFailure=yes", "-R", "127.0.0.1:8090:192.168.1.5:22", "user@example.com",
+        ];
+        let argv: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+        let p = parse_ssh_tunnel_args(&argv, 42).expect("reverse ssh tunnel");
+        assert_eq!(p.host, "user@example.com");
+        assert_eq!(p.ssh_port, 2222);
+        assert_eq!(p.remote_spec, "127.0.0.1:8090:192.168.1.5:22");
+        assert_eq!(p.keepalive_secs, 15);
+        assert_eq!(p.uptime_secs, 42);
+
+        let inline: Vec<String> = vec![
+            "/usr/bin/ssh.exe", "-R127.0.0.1:8090:192.168.1.5:22", "-p2200",
+            "-oPort=22", "-oServerAliveInterval=20", "host",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let p = parse_ssh_tunnel_args(&inline, 0).unwrap();
+        assert_eq!(p.host, "host");
+        assert_eq!(p.ssh_port, 22);
+        assert_eq!(p.keepalive_secs, 20);
+    }
+
+    #[test]
+    fn parse_ssh_tunnel_args_rejects_non_tunnels_and_conflicts() {
+        let to_argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parse_ssh_tunnel_args(&to_argv(&["bash", "-R", "1:2:3:4", "host"]), 0).is_none());
+        assert!(parse_ssh_tunnel_args(&to_argv(&["ssh", "host"]), 0).is_none());
+        assert!(parse_ssh_tunnel_args(&to_argv(&["ssh", "-R", "bad", "host"]), 0).is_none());
+        assert!(parse_ssh_tunnel_args(
+            &to_argv(&["ssh", "-R", "1:2:3:4", "-R", "5:6:7:8", "host"]),
+            0
+        )
+        .is_none());
+        assert!(parse_ssh_tunnel_args(
+            &to_argv(&["ssh", "-o", "ServerAliveInterval=9999", "-R", "1:2:3:4", "host"]),
+            0
+        )
+        .is_none());
+        assert!(parse_ssh_tunnel_args(&to_argv(&["ssh", "-R", "1:2:3:4", "-p", "0", "host"]), 0).is_none());
+        let dup = to_argv(&["ssh", "-R", "1:2:3:4", "-R", "1:2:3:4", "host"]);
+        assert!(parse_ssh_tunnel_args(&dup, 0).is_some());
+    }
+
+    #[test]
+    fn conflict_matches_remote_listen_port_and_skips_managed() {
+        assert_eq!(remote_listen_key("127.0.0.1:8090:1.2.3.4:22"), "127.0.0.1:8090");
+        assert_eq!(remote_listen_key("8090:1.2.3.4:22"), "8090:1.2.3.4");
+        let launch = TunnelLaunch {
+            host: "h".into(),
+            port: 22,
+            remote: "127.0.0.1:8090:1.2.3.4:22".into(),
+            keepalive: 30,
+            delay_secs: 10,
+            max_attempts: 0,
+        };
+        let p = |pid: u32, remote: &str| TunnelProcess {
+            pid,
+            host: "h".into(),
+            ssh_port: 22,
+            remote_spec: remote.into(),
+            keepalive_secs: 30,
+            uptime_secs: 0,
+        };
+        let scan = vec![
+            p(10, "127.0.0.1:8090:5.6.7.8:22"),
+            p(20, "127.0.0.1:9090:5.6.7.8:22"),
+        ];
+        let mut managed = HashSet::new();
+        assert_eq!(find_tunnel_conflict(&launch, &managed, &scan).unwrap().pid, 10);
+        managed.insert(10);
+        assert!(find_tunnel_conflict(&launch, &managed, &scan).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopted_state_reports_fields_and_stop_clears_it() {
+        let mut st = TunnelState {
+            active: true,
+            adopted_pid: Some(std::process::id()),
+            adopted_origin: true,
+            started_at: Some(Instant::now()),
+            launch: Some(TunnelLaunch {
+                host: "example.com".into(),
+                port: 2200,
+                remote: "127.0.0.1:8090:127.0.0.1:22".into(),
+                keepalive: 15,
+                delay_secs: 10,
+                max_attempts: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(tunnel_running(&mut st));
+        let j = tunnel_state_json(&mut st);
+        assert_eq!(j["state"], "running");
+        assert_eq!(j["pid"], std::process::id());
+        assert_eq!(j["adopted"], true);
+        assert_eq!(j["host"], "example.com");
+        assert_eq!(j["ssh_port"], 2200);
+        assert_eq!(j["remote_spec"], "127.0.0.1:8090:127.0.0.1:22");
+        assert_eq!(j["keepalive_secs"], 15);
+
+        let (child, pid, was_active) = take_tunnel_for_stop_full(&mut st);
+        assert!(child.is_none());
+        assert_eq!(pid, Some(std::process::id()));
+        assert!(was_active);
+        assert!(st.adopted_pid.is_none());
+        assert!(!st.active);
+        let j = tunnel_state_json(&mut st);
+        assert_eq!(j["state"], "stopped");
+        assert!(j["pid"].is_null());
+        assert_eq!(j["adopted"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dead_adopted_pid_is_cleared_not_running() {
+        let mut st = TunnelState {
+            active: true,
+            adopted_pid: Some(u32::MAX),
+            adopted_origin: true,
+            ..Default::default()
+        };
+        assert!(!tunnel_running(&mut st));
+        assert!(st.adopted_pid.is_none());
+        assert_eq!(tunnel_state_json(&mut st)["state"], "restarting");
+    }
+
+    #[test]
+    fn registry_allocates_distinct_ids() {
+        let mut reg = TunnelRegistry::default();
+        let a = reg.add(Arc::new(Mutex::new(TunnelState::default())), TunnelLaunch {
+            host: "h".into(), port: 22, remote: "1:2:3:4".into(), keepalive: 30, delay_secs: 10, max_attempts: 0,
+        });
+        let b = reg.add(Arc::new(Mutex::new(TunnelState::default())), TunnelLaunch {
+            host: "h".into(), port: 22, remote: "1:2:3:4".into(), keepalive: 30, delay_secs: 10, max_attempts: 0,
+        });
+        assert_ne!(a, b);
+        assert_eq!(reg.extra.len(), 2);
+    }
 
 }
