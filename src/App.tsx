@@ -92,6 +92,54 @@ interface ModelsDirInfo {
   exists: boolean;
 }
 
+interface LlmfitSystem {
+  total_ram_gb?: number;
+  available_ram_gb?: number;
+  cpu_cores?: number;
+  cpu_name?: string;
+  has_gpu?: boolean;
+  gpu_vram_gb?: number;
+  gpu_name?: string;
+  gpu_count?: number;
+  unified_memory?: boolean;
+  backend?: string;
+}
+
+interface LlmfitModel {
+  name: string;
+  provider?: string;
+  params_b?: number;
+  context_length?: number;
+  usable_context?: number;
+  fit_level?: string;
+  fit_label?: string;
+  run_mode_label?: string;
+  score?: number;
+  estimated_tps?: number;
+  runtime_label?: string;
+  best_quant?: string;
+  memory_required_gb?: number;
+  memory_available_gb?: number;
+  utilization_pct?: number;
+  notes?: string[];
+  use_case?: string;
+}
+
+interface LlmfitRecommendResponse {
+  system?: LlmfitSystem;
+  models?: LlmfitModel[];
+}
+
+const LLMFIT_USE_CASES: { value: string; label: string }[] = [
+  { value: "", label: "Все" },
+  { value: "general", label: "Общие" },
+  { value: "coding", label: "Кодинг" },
+  { value: "reasoning", label: "Рассуждения" },
+  { value: "chat", label: "Чат" },
+  { value: "multimodal", label: "Мультимодальные" },
+  { value: "embedding", label: "Эмбеддинги" },
+];
+
 interface LaunchPreview {
   exe: string;
   dir: string | null;
@@ -484,6 +532,16 @@ function App() {
   const [modelsDirError, setModelsDirError] = useState<string | null>(null);
   const [localScanError, setLocalScanError] = useState<string | null>(null);
   const [browseLoaded, setBrowseLoaded] = useState(false);
+  const [hardware, setHardware] = useState<LlmfitSystem | null>(null);
+  const [hardwareError, setHardwareError] = useState<string | null>(null);
+  const [hardwareLoading, setHardwareLoading] = useState(false);
+  const [recommendations, setRecommendations] = useState<LlmfitModel[]>([]);
+  const [recError, setRecError] = useState<string | null>(null);
+  const [recLoading, setRecLoading] = useState(false);
+  const [recUseCase, setRecUseCase] = useState("");
+  const [llmfitRefresh, setLlmfitRefresh] = useState(0);
+  const llmfitSeqRef = useRef(0);
+  const hardwareLoadedRef = useRef(false);
   const lastModelsDirRef = useRef<string | null>(null);
   // Only the loaded/saved models_dir triggers a scan, never an unsaved keystroke.
   const [appliedModelsDir, setAppliedModelsDir] = useState<string | null>(null);
@@ -640,6 +698,40 @@ function App() {
       setBrowseLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (tab !== "models") return;
+    const seq = ++llmfitSeqRef.current;
+    setRecLoading(true);
+    setRecError(null);
+    const args: Record<string, unknown> = { limit: 5 };
+    if (recUseCase) args.useCase = recUseCase;
+    invoke<LlmfitRecommendResponse>("get_model_recommendations", args)
+      .then((res) => {
+        if (seq !== llmfitSeqRef.current) return;
+        setRecommendations(Array.isArray(res?.models) ? res.models : []);
+        if (res?.system) setHardware(res.system);
+      })
+      .catch((e) => {
+        if (seq !== llmfitSeqRef.current) return;
+        setRecommendations([]);
+        setRecError(humanError(e, "Не удалось получить рекомендации"));
+      })
+      .finally(() => {
+        if (seq === llmfitSeqRef.current) setRecLoading(false);
+      });
+    if (!hardwareLoadedRef.current) {
+      setHardwareLoading(true);
+      setHardwareError(null);
+      invoke<{ system?: LlmfitSystem }>("get_hardware_profile")
+        .then((res) => {
+          hardwareLoadedRef.current = true;
+          if (res?.system) setHardware(res.system);
+        })
+        .catch((e) => setHardwareError(humanError(e, "Не удалось определить оборудование")))
+        .finally(() => setHardwareLoading(false));
+    }
+  }, [tab, recUseCase, llmfitRefresh]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2342,6 +2434,110 @@ function App() {
                           ) : null}
                           Выбрать
                         </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Hardware and model recommendations (llmfit) */}
+            <section className="flex flex-col gap-2" aria-label="Оборудование и рекомендации моделей">
+              <div className="flex items-center gap-2">
+                <Cpu className="h-4 w-4 text-muted" aria-hidden="true" />
+                <h2 className="text-sm font-medium">Оборудование и рекомендации</h2>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="ml-auto"
+                  onClick={() => {
+                    hardwareLoadedRef.current = false;
+                    setLlmfitRefresh((n) => n + 1);
+                  }}
+                  disabled={recLoading || hardwareLoading}
+                  aria-busy={recLoading || hardwareLoading}
+                  aria-label="Обновить диагностику оборудования"
+                >
+                  {recLoading || hardwareLoading ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  Обновить
+                </Button>
+              </div>
+
+              {hardwareLoading && !hardware ? (
+                <p className="text-sm text-muted" role="status">Определение оборудования...</p>
+              ) : hardwareError ? (
+                <p className="text-sm text-error" role="alert">{hardwareError}</p>
+              ) : hardware ? (
+                <div className="rounded-md border border-edge bg-sunken p-card flex flex-col gap-1.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-medium break-words min-w-0">
+                      {hardware.gpu_name ?? (hardware.has_gpu ? "GPU" : "Без GPU")}
+                    </span>
+                    {hardware.backend && <Badge variant="neutral">{hardware.backend}</Badge>}
+                  </div>
+                  <p className="text-xs text-muted flex flex-wrap gap-x-3 gap-y-1">
+                    {typeof hardware.gpu_vram_gb === "number" && <span>VRAM: {hardware.gpu_vram_gb.toFixed(1)} GB</span>}
+                    {typeof hardware.gpu_count === "number" && hardware.gpu_count > 1 && <span>GPU: {hardware.gpu_count}</span>}
+                    {typeof hardware.total_ram_gb === "number" && <span>RAM: {hardware.total_ram_gb.toFixed(1)} GB</span>}
+                    {hardware.cpu_name && <span className="break-words">{hardware.cpu_name}</span>}
+                    {typeof hardware.cpu_cores === "number" && <span>Потоков: {hardware.cpu_cores}</span>}
+                  </p>
+                </div>
+              ) : null}
+
+              <div className="flex gap-2 flex-wrap" role="group" aria-label="Сценарий использования">
+                {LLMFIT_USE_CASES.map((u) => (
+                  <Button
+                    key={u.value || "all"}
+                    variant={recUseCase === u.value ? "default" : "secondary"}
+                    size="sm"
+                    aria-pressed={recUseCase === u.value}
+                    onClick={() => setRecUseCase(u.value)}
+                  >
+                    {u.label}
+                  </Button>
+                ))}
+              </div>
+
+              {recLoading ? (
+                <p className="text-sm text-muted flex items-center gap-2" role="status">
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  Подбор моделей под оборудование...
+                </p>
+              ) : recError ? (
+                <p className="text-sm text-error" role="alert">{recError}</p>
+              ) : recommendations.length === 0 ? (
+                <div className="rounded-md border border-edge bg-sunken p-card">
+                  <p className="text-sm text-muted">
+                    llmfit не нашёл моделей под это оборудование и сценарий. Попробуйте другой сценарий.
+                  </p>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {recommendations.map((m, i) => (
+                    <div key={`${m.name}-${i}`} className="rounded-md border border-edge bg-sunken p-3 flex flex-col gap-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="text-sm font-medium break-words min-w-0">{m.name}</p>
+                        {(m.fit_label || m.fit_level) && (
+                          <Badge variant={(m.fit_level ?? "").toLowerCase() === "perfect" ? "success" : (m.fit_level ?? "").toLowerCase() === "good" ? "neutral" : "warning"}>
+                            {m.fit_label ?? m.fit_level}
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="text-xs text-muted flex flex-wrap gap-x-3 gap-y-1">
+                        {m.best_quant && <span>Квантизация: {m.best_quant}</span>}
+                        {typeof m.estimated_tps === "number" && <span>~{m.estimated_tps.toFixed(1)} tok/s</span>}
+                        {typeof m.memory_required_gb === "number" && <span>Память: {m.memory_required_gb.toFixed(1)} GB</span>}
+                        {typeof m.usable_context === "number" && <span>Контекст: {m.usable_context.toLocaleString("ru-RU")}</span>}
+                        {m.runtime_label && <span>Runtime: {m.runtime_label}</span>}
+                        {typeof m.score === "number" && <span>Оценка: {m.score.toFixed(0)}</span>}
+                      </p>
+                      {Array.isArray(m.notes) && m.notes.length > 0 && (
+                        <p className="text-xs text-muted break-words">{m.notes.join(". ")}</p>
                       )}
                     </div>
                   ))}

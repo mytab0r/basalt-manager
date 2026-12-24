@@ -94,6 +94,8 @@ pub fn run() {
             browse_models,
             preview_basalt_launch,
             get_models_dir,
+            get_hardware_profile,
+            get_model_recommendations,
             read_basalt_config,
             write_basalt_config,
             list_model_files,
@@ -4211,6 +4213,111 @@ async fn run_hidden_capture(
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+// ==================== llmfit hardware & model recommendations ====================
+
+const LLMFIT_TIMEOUT: Duration = Duration::from_secs(25);
+const LLMFIT_USE_CASES: [&str; 6] = ["general", "coding", "reasoning", "chat", "multimodal", "embedding"];
+const LLMFIT_MIN_FITS: [&str; 3] = ["perfect", "good", "marginal"];
+
+fn llmfit_recommend_args(
+    limit: Option<u32>,
+    use_case: Option<&str>,
+    min_fit: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let limit = limit.unwrap_or(5);
+    if !(1..=20).contains(&limit) {
+        return Err("limit должен быть от 1 до 20".into());
+    }
+    let mut args = vec!["recommend".to_string(), "--json".to_string(), "--limit".to_string(), limit.to_string()];
+    if let Some(use_case) = use_case.filter(|v| !v.is_empty()) {
+        if !LLMFIT_USE_CASES.contains(&use_case) {
+            return Err(format!("Недопустимый use_case: {}", use_case));
+        }
+        args.push("--use-case".into());
+        args.push(use_case.to_string());
+    }
+    if let Some(min_fit) = min_fit.filter(|v| !v.is_empty()) {
+        if !LLMFIT_MIN_FITS.contains(&min_fit) {
+            return Err(format!("Недопустимый min_fit: {}", min_fit));
+        }
+        args.push("--min-fit".into());
+        args.push(min_fit.to_string());
+    }
+    Ok(args)
+}
+
+fn find_llmfit_in_dirs(dirs: impl Iterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
+    dirs.map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+fn resolve_llmfit() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("LLMFIT_PATH").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Ok(p);
+    }
+    let name = if cfg!(windows) { "llmfit.exe" } else { "llmfit" };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        dirs.push(exe_dir);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    if let Some(p) = find_llmfit_in_dirs(dirs.into_iter(), name) {
+        return Ok(p);
+    }
+    Err("llmfit не найден. Положите llmfit.exe рядом с Basalt Manager, добавьте его в PATH или укажите LLMFIT_PATH.".into())
+}
+
+async fn run_llmfit_json(args: &[&str]) -> Result<serde_json::Value, String> {
+    let exe = resolve_llmfit()?;
+    let mut c = Command::new(&exe);
+    hide_console_window(&mut c);
+    c.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = c.spawn().map_err(|e| format!("Не удалось запустить llmfit ({}): {}", exe.display(), e))?;
+    let out = tokio::time::timeout(LLMFIT_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| "llmfit не ответил за 25 секунд".to_string())?
+        .map_err(|e| format!("Ошибка llmfit: {}", e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail: String = stderr.trim().chars().take(300).collect();
+        return Err(if detail.is_empty() {
+            format!("llmfit завершился с кодом {:?}", out.status.code())
+        } else {
+            format!("llmfit завершился с ошибкой: {}", detail)
+        });
+    }
+    parse_llmfit_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_llmfit_json(stdout: &str) -> Result<serde_json::Value, String> {
+    let text = stdout.trim();
+    if text.is_empty() {
+        return Err("llmfit вернул пустой ответ".into());
+    }
+    serde_json::from_str(text).map_err(|e| format!("llmfit вернул некорректный JSON: {}", e))
+}
+
+#[tauri::command]
+async fn get_hardware_profile() -> Result<serde_json::Value, String> {
+    run_llmfit_json(&["system", "--json"]).await
+}
+
+#[tauri::command]
+async fn get_model_recommendations(
+    limit: Option<u32>,
+    use_case: Option<String>,
+    min_fit: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let args = llmfit_recommend_args(limit, use_case.as_deref(), min_fit.as_deref())?;
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_llmfit_json(&refs).await
 }
 
 fn parse_git_credential_password(output: &str) -> Option<String> {
@@ -11003,5 +11110,47 @@ Host other
         bad.host = "h".into();
         bad.ssh_port = 0;
         assert!(new_adopted_tunnel_launch(&cfg, &bad).is_err());
+    }
+
+    #[test]
+    fn llmfit_recommend_args_validate_and_build() {
+        assert_eq!(
+            llmfit_recommend_args(None, None, None).unwrap(),
+            vec!["recommend", "--json", "--limit", "5"]
+        );
+        assert_eq!(
+            llmfit_recommend_args(Some(10), Some("coding"), Some("good")).unwrap(),
+            vec!["recommend", "--json", "--limit", "10", "--use-case", "coding", "--min-fit", "good"]
+        );
+        assert_eq!(
+            llmfit_recommend_args(Some(3), Some(""), Some("")).unwrap(),
+            vec!["recommend", "--json", "--limit", "3"]
+        );
+        assert!(llmfit_recommend_args(Some(0), None, None).is_err());
+        assert!(llmfit_recommend_args(Some(21), None, None).is_err());
+        assert!(llmfit_recommend_args(None, Some("evil; rm -rf"), None).is_err());
+        assert!(llmfit_recommend_args(None, None, Some("bad")).is_err());
+    }
+
+    #[test]
+    fn llmfit_parse_json_rejects_bad_output() {
+        assert!(parse_llmfit_json("{\"system\": {}}").is_ok());
+        assert!(parse_llmfit_json("  ").is_err());
+        assert!(parse_llmfit_json("not json").is_err());
+    }
+
+    #[test]
+    fn find_llmfit_prefers_first_existing_candidate() {
+        let tmp = std::env::temp_dir().join(format!("llmfit-find-test-{}", std::process::id()));
+        let a = tmp.join("a");
+        let b = tmp.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("llmfit.exe"), b"x").unwrap();
+        let dirs = vec![a.clone(), b.clone()];
+        assert_eq!(find_llmfit_in_dirs(dirs.into_iter(), "llmfit.exe"), Some(b.join("llmfit.exe")));
+        let dirs = vec![a.clone()];
+        assert_eq!(find_llmfit_in_dirs(dirs.into_iter(), "llmfit.exe"), None);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
