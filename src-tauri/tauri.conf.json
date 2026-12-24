@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/tauri.conf.json",
   "productName": "basalt-manager",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "identifier": "com.basalt.manager",
   "build": {
     "beforeDevCommand": "npm run dev",
