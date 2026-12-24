@@ -36,10 +36,13 @@ export interface ListedTunnel extends TunnelState {
   id: number | null;
   managed: boolean;
   adopted: boolean;
+  autostart: boolean;
   host?: string;
   ssh_port?: number;
   remote_spec?: string;
   keepalive_secs?: number;
+  external_pid?: number;
+  external_uptime_secs?: number;
 }
 
 export interface TunnelList {
@@ -138,15 +141,20 @@ export function parseTunnelList(payload: unknown): TunnelList {
     const remote = optionalString(src?.remote_spec);
     const sshPort = optionalNumber(src?.ssh_port);
     const keepalive = optionalNumber(src?.keepalive_secs);
+    const externalPid = optionalNumber(src?.external_pid);
+    const externalUptime = optionalNumber(src?.external_uptime_secs);
     return {
       ...base,
       id,
       managed: boolOr(src?.managed, false),
       adopted: boolOr(src?.adopted, false),
+      autostart: boolOr(src?.autostart, false),
       ...(host !== undefined ? { host } : {}),
       ...(sshPort !== undefined ? { ssh_port: sshPort } : {}),
       ...(remote !== undefined ? { remote_spec: remote } : {}),
       ...(keepalive !== undefined ? { keepalive_secs: keepalive } : {}),
+      ...(externalPid !== undefined ? { external_pid: externalPid } : {}),
+      ...(externalUptime !== undefined ? { external_uptime_secs: externalUptime } : {}),
     };
   });
   const scanError = optionalString(o?.scan_error);

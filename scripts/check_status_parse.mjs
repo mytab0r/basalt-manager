@@ -153,11 +153,14 @@ assert.deepEqual(
     scan_error: "ps failed",
     tunnels: [
       {
-        id: 0, managed: true, adopted: false, state: "running", pid: 11, uptime_secs: 9,
+        id: 0, managed: true, adopted: false, autostart: true, state: "running", pid: 11, uptime_secs: 9,
         attempts: 0, delay_secs: 10, host: "h", ssh_port: 22, remote_spec: "127.0.0.1:8090:127.0.0.1:22",
         keepalive_secs: 15,
       },
-      { id: 7, managed: true, adopted: true, state: "restarting", pid: 12, attempts: 1 },
+      {
+        id: 7, managed: true, adopted: true, state: "restarting", pid: 12, attempts: 1,
+        external_pid: 77, external_uptime_secs: 123,
+      },
       { id: null, managed: false, adopted: false, state: "running", pid: 13, remote_spec: "127.0.0.1:9090:127.0.0.1:22" },
     ],
   }),
@@ -165,21 +168,28 @@ assert.deepEqual(
     tunnels: [
       {
         state: "running", pid: 11, uptime_secs: 9, attempts: 0, delay_secs: 10, id: 0,
-        managed: true, adopted: false, host: "h", ssh_port: 22,
+        managed: true, adopted: false, autostart: true, host: "h", ssh_port: 22,
         remote_spec: "127.0.0.1:8090:127.0.0.1:22", keepalive_secs: 15,
       },
       {
         state: "restarting", pid: 12, uptime_secs: 0, attempts: 1, delay_secs: 0, id: 7,
-        managed: true, adopted: true,
+        managed: true, adopted: true, autostart: false, external_pid: 77, external_uptime_secs: 123,
       },
       {
         state: "running", pid: 13, uptime_secs: 0, attempts: 0, delay_secs: 0, id: null,
-        managed: false, adopted: false, remote_spec: "127.0.0.1:9090:127.0.0.1:22",
+        managed: false, adopted: false, autostart: false, remote_spec: "127.0.0.1:9090:127.0.0.1:22",
       },
     ],
     scanError: "ps failed",
   },
 );
+
+// Invalid external fields are ignored rather than leaked into the UI.
+const badExternal = parseTunnelList({
+  tunnels: [{ id: 1, managed: true, external_pid: "77", external_uptime_secs: "5" }],
+}).tunnels[0];
+assert.equal("external_pid" in badExternal, false);
+assert.equal("external_uptime_secs" in badExternal, false);
 
 // Server labels: online/external/offline/stopped.
 const runningServer = {

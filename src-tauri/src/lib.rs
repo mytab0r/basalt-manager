@@ -75,7 +75,12 @@ pub fn run() {
             get_tunnel_state,
             list_tunnels,
             adopt_tunnel,
+            start_managed_tunnel,
             stop_managed_tunnel,
+            remove_managed_tunnel,
+            set_tunnel_autostart,
+            set_basalt_autostart,
+            set_app_autostart,
             search_models,
             get_model_info,
             download_model,
@@ -183,6 +188,47 @@ pub fn run() {
                 });
             }
 
+            // Restore saved extra tunnels (preserving ids) and honour autostart flags.
+            if let Some(state) = app.try_state::<AppState>() {
+                let cfg = state.settings.lock().unwrap().config().clone();
+                let logger = state.logger();
+                restore_saved_tunnels(&mut state.tunnels.lock().unwrap(), &cfg, &logger);
+                let (basalt_start, plan) = startup_tunnel_plan(&cfg);
+                if basalt_start || !plan.is_empty() {
+                    let handle = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        if basalt_start {
+                            if let Some(st) = handle.try_state::<AppState>() {
+                                let logger = st.logger();
+                                let h = handle.clone();
+                                if let Err(e) =
+                                    start_basalt_inner(h, st, serde_json::json!({})).await
+                                {
+                                    logger.app(
+                                        "stderr",
+                                        format!("Автозапуск Basalt: {}", e),
+                                    );
+                                }
+                            }
+                        }
+                        for item in plan {
+                            let id = match item {
+                                StartupTunnel::Primary => 0,
+                                StartupTunnel::Saved(id) => id,
+                            };
+                            if let Err(e) = start_managed_tunnel_inner(handle.clone(), id).await {
+                                if let Some(st) = handle.try_state::<AppState>() {
+                                    st.logger().app(
+                                        "stderr",
+                                        format!("Автозапуск туннеля {}: {}", id, e),
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+
             Ok(())
         })
         .run(tauri::generate_context!())
@@ -214,6 +260,228 @@ struct TunnelLaunch {
     keepalive: u64,
     delay_secs: u64,
     max_attempts: u64,
+}
+
+fn default_ssh_port() -> u64 { 22 }
+fn default_keepalive_secs() -> u64 { 30 }
+fn default_restart_delay_secs() -> u64 { 10 }
+
+/// Primary tunnel config (`tunnel` object). Missing fields use the legacy
+/// defaults; `autostart` defaults to false for configs written before it existed.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+struct TunnelConfig {
+    #[serde(default)]
+    ssh_host: String,
+    #[serde(default = "default_ssh_port")]
+    ssh_port: u64,
+    #[serde(default)]
+    remote_spec: String,
+    #[serde(default = "default_keepalive_secs")]
+    keepalive_secs: u64,
+    #[serde(default = "default_restart_delay_secs")]
+    restart_delay_secs: u64,
+    #[serde(default)]
+    restart_max_attempts: u64,
+    #[serde(default)]
+    autostart: bool,
+}
+
+impl Default for TunnelConfig {
+    fn default() -> Self {
+        TunnelConfig {
+            ssh_host: String::new(),
+            ssh_port: default_ssh_port(),
+            remote_spec: String::new(),
+            keepalive_secs: default_keepalive_secs(),
+            restart_delay_secs: default_restart_delay_secs(),
+            restart_max_attempts: 0,
+            autostart: false,
+        }
+    }
+}
+
+/// Saved additional tunnel (`tunnels` array item).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct ManagedTunnel {
+    #[serde(default)]
+    id: u64,
+    ssh_host: String,
+    #[serde(default = "default_ssh_port")]
+    ssh_port: u64,
+    remote_spec: String,
+    #[serde(default = "default_keepalive_secs")]
+    keepalive_secs: u64,
+    #[serde(default = "default_restart_delay_secs")]
+    restart_delay_secs: u64,
+    #[serde(default)]
+    restart_max_attempts: u64,
+    #[serde(default)]
+    autostart: bool,
+}
+
+/// Top-level autostart flags with backward-compatible defaults.
+#[derive(Deserialize, Default, Clone, Debug, PartialEq)]
+struct AutostartFlags {
+    #[serde(default)]
+    basalt_autostart: bool,
+    #[serde(default)]
+    autostart_with_windows: bool,
+}
+
+fn config_tunnel(cfg: &serde_json::Value) -> TunnelConfig {
+    cfg.get("tunnel")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+fn parse_saved_tunnel(v: &serde_json::Value) -> Option<ManagedTunnel> {
+    serde_json::from_value::<ManagedTunnel>(v.clone())
+        .ok()
+        .filter(|t| t.id > 0)
+}
+
+fn saved_tunnels(cfg: &serde_json::Value) -> Vec<ManagedTunnel> {
+    cfg.get("tunnels")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(parse_saved_tunnel).collect())
+        .unwrap_or_default()
+}
+
+fn max_raw_tunnel_id(cfg: &serde_json::Value) -> u64 {
+    cfg.get("tunnels")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("id").and_then(|v| v.as_u64()))
+                .max()
+        })
+        .unwrap_or(0)
+}
+
+fn tunnels_array_mut(cfg: &mut serde_json::Value) -> Result<&mut Vec<serde_json::Value>, String> {
+    let obj = cfg.as_object_mut().ok_or("Конфиг повреждён")?;
+    let v = obj
+        .entry("tunnels".to_string())
+        .or_insert_with(|| serde_json::json!([]));
+    if !v.is_array() {
+        *v = serde_json::json!([]);
+    }
+    Ok(v.as_array_mut().unwrap())
+}
+
+fn next_tunnel_id(cfg: &serde_json::Value, registry_next_id: u64) -> u64 {
+    next_saved_tunnel_id(
+        &saved_tunnels(cfg),
+        registry_next_id.max(max_raw_tunnel_id(cfg)),
+    )
+}
+
+fn primary_autostart(cfg: &serde_json::Value) -> bool {
+    config_tunnel(cfg).autostart
+}
+
+fn validate_launch_limits(
+    port: u64,
+    remote: &str,
+    keepalive: u64,
+    delay_secs: u64,
+    max_attempts: u64,
+) -> Result<(), String> {
+    if port == 0 || port > 65535 {
+        return Err(format!("Неверный SSH порт: {}", port));
+    }
+    if keepalive > 3600 {
+        return Err(format!("Некорректное значение keepalive_secs: {}", keepalive));
+    }
+    if delay_secs == 0 || delay_secs > 3600 {
+        return Err(format!("Некорректное значение restart_delay_secs: {}", delay_secs));
+    }
+    if max_attempts > 1000 {
+        return Err(format!("Некорректное значение restart_max_attempts: {}", max_attempts));
+    }
+    validate_remote_spec(remote)
+}
+
+fn saved_tunnel_launch(t: &ManagedTunnel) -> Result<TunnelLaunch, String> {
+    if t.ssh_host.is_empty() {
+        return Err("Укажите SSH-хост туннеля".to_string());
+    }
+    if t.ssh_host.starts_with('-') {
+        return Err(format!("Некорректный SSH-хост туннеля: '{}'", t.ssh_host));
+    }
+    validate_launch_limits(
+        t.ssh_port,
+        &t.remote_spec,
+        t.keepalive_secs,
+        t.restart_delay_secs,
+        t.restart_max_attempts,
+    )?;
+    Ok(TunnelLaunch {
+        host: t.ssh_host.clone(),
+        port: t.ssh_port,
+        remote: t.remote_spec.clone(),
+        keepalive: t.keepalive_secs,
+        delay_secs: t.restart_delay_secs,
+        max_attempts: t.restart_max_attempts,
+    })
+}
+
+fn next_saved_tunnel_id(saved: &[ManagedTunnel], registry_next_id: u64) -> u64 {
+    saved
+        .iter()
+        .map(|t| t.id)
+        .chain(std::iter::once(registry_next_id))
+        .max()
+        .unwrap_or(0)
+        .wrapping_add(1)
+}
+
+#[derive(Debug, PartialEq)]
+enum AdoptTarget {
+    Primary,
+    Extra(u64),
+    New,
+}
+
+fn adopt_target_for_remote(cfg: &serde_json::Value, found: &TunnelProcess) -> AdoptTarget {
+    let key = remote_listen_key(&found.remote_spec);
+    let primary_key = cfg
+        .get("tunnel")
+        .and_then(|t| t.get("remote_spec"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(remote_listen_key);
+    if primary_key.as_deref() == Some(key.as_str()) && parse_tunnel_launch(cfg).is_ok() {
+        return AdoptTarget::Primary;
+    }
+    if let Some(extra) = saved_tunnels(cfg)
+        .into_iter()
+        .find(|t| remote_listen_key(&t.remote_spec) == key && saved_tunnel_launch(t).is_ok())
+    {
+        return AdoptTarget::Extra(extra.id);
+    }
+    AdoptTarget::New
+}
+
+#[derive(Debug, PartialEq)]
+enum StartupTunnel {
+    Primary,
+    Saved(u64),
+}
+
+fn startup_tunnel_plan(cfg: &serde_json::Value) -> (bool, Vec<StartupTunnel>) {
+    let flags: AutostartFlags = serde_json::from_value(cfg.clone()).unwrap_or_default();
+    let mut plan = Vec::new();
+    if primary_autostart(cfg) && parse_tunnel_launch(cfg).is_ok() {
+        plan.push(StartupTunnel::Primary);
+    }
+    for t in saved_tunnels(cfg) {
+        if t.autostart && saved_tunnel_launch(&t).is_ok() {
+            plan.push(StartupTunnel::Saved(t.id));
+        }
+    }
+    (flags.basalt_autostart, plan)
 }
 
 #[derive(Default)]
@@ -301,7 +569,7 @@ fn tunnel_adopt_child(state: &mut TunnelState, session_id: u64, child: Child) ->
     Ok(())
 }
 
-struct ManagedTunnel {
+struct ManagedTunnelRuntime {
     id: u64,
     state: Arc<Mutex<TunnelState>>,
     launch: TunnelLaunch,
@@ -310,15 +578,35 @@ struct ManagedTunnel {
 #[derive(Default)]
 struct TunnelRegistry {
     next_id: u64,
-    extra: Vec<ManagedTunnel>,
+    extra: Vec<ManagedTunnelRuntime>,
 }
 
 impl TunnelRegistry {
     fn add(&mut self, state: Arc<Mutex<TunnelState>>, launch: TunnelLaunch) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
         let id = self.next_id;
-        self.extra.push(ManagedTunnel { id, state, launch });
+        self.extra.push(ManagedTunnelRuntime { id, state, launch });
         id
+    }
+
+    fn restore(&mut self, id: u64, state: Arc<Mutex<TunnelState>>, launch: TunnelLaunch) {
+        if id == 0 || self.extra.iter().any(|t| t.id == id) {
+            return;
+        }
+        self.next_id = self.next_id.max(id);
+        self.extra.push(ManagedTunnelRuntime { id, state, launch });
+    }
+
+    fn add_with_id(&mut self, id: u64, state: Arc<Mutex<TunnelState>>, launch: TunnelLaunch) {
+        if id == 0 {
+            return;
+        }
+        if let Some(entry) = self.extra.iter_mut().find(|t| t.id == id) {
+            entry.launch = launch;
+            return;
+        }
+        self.next_id = self.next_id.max(id);
+        self.extra.push(ManagedTunnelRuntime { id, state, launch });
     }
 }
 
@@ -1347,13 +1635,14 @@ async fn start_tunnel(app: AppHandle, state: State<'_, AppState>, config: serde_
         }
     }
     let managed = collect_managed_pids(&state);
-    if let Ok(scanned) = scan_tunnel_processes_async().await {
-        if let Some(conflict) = find_tunnel_conflict(&launch, &managed, &scanned) {
-            return Err(format!(
-                "Туннель не запущен: {} уже используется ssh процессом (PID {}). Возьмите его под управление в списке туннелей или остановите.",
-                launch.remote, conflict.pid
-            ));
-        }
+    let scanned = scan_tunnel_processes_async()
+        .await
+        .map_err(|e| format!("Не удалось проверить запущенные туннели: {}", e))?;
+    if let Some(conflict) = find_tunnel_conflict(&launch, &managed, &scanned) {
+        return Err(format!(
+            "Туннель не запущен: {} уже используется ssh процессом (PID {}). Возьмите его под управление в списке туннелей или остановите.",
+            launch.remote, conflict.pid
+        ));
     }
     let events = Events::from_app(&app);
     start_tunnel_with(
@@ -1381,6 +1670,21 @@ where
     F: Fn(&TunnelLaunch) -> std::io::Result<Child> + Send + Sync + 'static,
 {
     let launch = parse_tunnel_launch(&config)?;
+    start_tunnel_launch_with(tunnel_arc, logs, secrets, launch, spawn_fn, probe, events).await
+}
+
+async fn start_tunnel_launch_with<F>(
+    tunnel_arc: Arc<Mutex<TunnelState>>,
+    logs: Arc<Mutex<LogBuffer>>,
+    secrets: Arc<RwLock<Vec<String>>>,
+    launch: TunnelLaunch,
+    spawn_fn: F,
+    probe: Duration,
+    events: Events,
+) -> Result<String, String>
+where
+    F: Fn(&TunnelLaunch) -> std::io::Result<Child> + Send + Sync + 'static,
+{
     let logger = Logger { logs, secrets };
     let (my_session, handles, pid, spawn_instant) = {
         let mut tunnel = tunnel_arc.lock().unwrap();
@@ -2154,18 +2458,63 @@ async fn stop_tunnel_state(arc: &Arc<Mutex<TunnelState>>, verify_adopted: bool) 
     Ok(was_active)
 }
 
+fn merge_external_into_managed(
+    tunnels: &mut Vec<serde_json::Value>,
+    scanned: Vec<TunnelProcess>,
+    managed_pids: &HashSet<u32>,
+) {
+    let managed_count = tunnels.len();
+    let mut external_assigned = vec![false; managed_count];
+    for p in scanned {
+        if managed_pids.contains(&p.pid) {
+            continue;
+        }
+        let key = remote_listen_key(&p.remote_spec);
+        let candidate_idx = (0..managed_count).find(|&i| {
+            if external_assigned[i] {
+                return false;
+            }
+            let entry = &tunnels[i];
+            let has_own_pid = entry
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .map_or(false, |pid| pid > 0);
+            if has_own_pid {
+                return false;
+            }
+            entry
+                .get("remote_spec")
+                .and_then(|v| v.as_str())
+                .map(remote_listen_key)
+                .as_deref()
+                == Some(key.as_str())
+        });
+        if let Some(idx) = candidate_idx {
+            if let Some(map) = tunnels[idx].as_object_mut() {
+                map.insert("external_pid".to_string(), serde_json::json!(p.pid));
+                map.insert("external_uptime_secs".to_string(), serde_json::json!(p.uptime_secs));
+            }
+            external_assigned[idx] = true;
+        } else {
+            tunnels.push(tunnel_process_json(&p));
+        }
+    }
+}
+
 #[tauri::command]
 async fn list_tunnels(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let configured = {
-        let cfg = state.settings.lock().unwrap().config().clone();
-        parse_tunnel_launch(&cfg).ok()
-    };
+    let cfg = state.settings.lock().unwrap().config().clone();
+    let configured = parse_tunnel_launch(&cfg).ok();
+    let saved = saved_tunnels(&cfg);
     let mut primary_json = {
         let mut guard = state.tunnel.lock().unwrap();
         tunnel_state_json(&mut guard)
     };
     if let Some(launch) = &configured {
         fill_launch_fields(&mut primary_json, launch);
+    }
+    if let Some(map) = primary_json.as_object_mut() {
+        map.insert("autostart".to_string(), serde_json::json!(primary_autostart(&cfg)));
     }
     let mut managed_pids: HashSet<u32> = HashSet::new();
     if let Some(pid) = primary_json.get("pid").and_then(|v| v.as_u64()) {
@@ -2190,6 +2539,14 @@ async fn list_tunnels(state: State<'_, AppState>) -> Result<serde_json::Value, S
             tunnel_state_json(&mut guard)
         };
         fill_launch_fields(&mut value, &launch);
+        if let Some(map) = value.as_object_mut() {
+            let autostart = saved
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.autostart)
+                .unwrap_or(false);
+            map.insert("autostart".to_string(), serde_json::json!(autostart));
+        }
         if let Some(pid) = value.get("pid").and_then(|v| v.as_u64()) {
             if pid > 0 {
                 managed_pids.insert(pid as u32);
@@ -2200,20 +2557,139 @@ async fn list_tunnels(state: State<'_, AppState>) -> Result<serde_json::Value, S
 
     let mut scan_error: Option<String> = None;
     match scan_tunnel_processes_async().await {
-        Ok(scanned) => {
-            for p in scanned {
-                if managed_pids.contains(&p.pid) {
-                    continue;
-                }
-                tunnels.push(tunnel_process_json(&p));
-            }
-        }
+        Ok(scanned) => merge_external_into_managed(&mut tunnels, scanned, &managed_pids),
         Err(e) => scan_error = Some(e),
     }
     Ok(serde_json::json!({
         "tunnels": tunnels,
         "scan_error": scan_error,
     }))
+}
+
+fn restore_saved_tunnels(reg: &mut TunnelRegistry, cfg: &serde_json::Value, logger: &Logger) {
+    let mut saved = saved_tunnels(cfg);
+    saved.sort_by_key(|t| t.id);
+    let mut seen = HashSet::new();
+    for t in saved {
+        if t.id == 0 {
+            logger.app("stderr", "Туннель без id пропущен");
+            continue;
+        }
+        if !seen.insert(t.id) {
+            logger.app("stderr", format!("Дублирующийся id туннеля {} пропущен", t.id));
+            continue;
+        }
+        match saved_tunnel_launch(&t) {
+            Ok(launch) => {
+                let arc = Arc::new(Mutex::new(TunnelState::default()));
+                reg.restore(t.id, arc, launch);
+            }
+            Err(e) => logger.app("stderr", format!("Туннель {}: {}", t.id, e)),
+        }
+    }
+}
+
+fn ensure_extra_entry(
+    tunnels: &Arc<Mutex<TunnelRegistry>>,
+    id: u64,
+    launch: TunnelLaunch,
+) -> Arc<Mutex<TunnelState>> {
+    let mut reg = tunnels.lock().unwrap();
+    if let Some(entry) = reg.extra.iter_mut().find(|t| t.id == id) {
+        let inactive = {
+            let guard = entry.state.lock().unwrap();
+            !guard.active && guard.child.is_none() && guard.adopted_pid.is_none()
+        };
+        if inactive {
+            entry.launch = launch;
+        }
+        return entry.state.clone();
+    }
+    let arc = Arc::new(Mutex::new(TunnelState::default()));
+    reg.add_with_id(id, arc.clone(), launch);
+    arc
+}
+
+async fn start_managed_tunnel_inner(app: AppHandle, id: u64) -> Result<String, String> {
+    let state = app
+        .try_state::<AppState>()
+        .ok_or("Состояние приложения недоступно")?;
+    let cfg = state.settings.lock().unwrap().config().clone();
+    let (arc, launch) = if id == 0 {
+        let launch = parse_tunnel_launch(&cfg)?;
+        (Arc::clone(&state.tunnel), launch)
+    } else {
+        let saved = saved_tunnels(&cfg)
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| "Туннель не найден".to_string())?;
+        let launch = saved_tunnel_launch(&saved)?;
+        let arc = ensure_extra_entry(&state.tunnels, id, launch.clone());
+        (arc, launch)
+    };
+    {
+        let guard = arc.lock().unwrap();
+        if guard.active || guard.child.is_some() || guard.adopted_pid.is_some() {
+            return Err("Туннель уже запущен".to_string());
+        }
+    }
+    let managed = collect_managed_pids(&state);
+    let scanned = scan_tunnel_processes_async()
+        .await
+        .map_err(|e| format!("Не удалось проверить запущенные туннели: {}", e))?;
+    if let Some(conflict) = find_tunnel_conflict(&launch, &managed, &scanned) {
+        return Err(format!(
+            "Туннель не запущен: {} уже используется ssh процессом (PID {}). Возьмите его под управление в списке туннелей или остановите.",
+            launch.remote, conflict.pid
+        ));
+    }
+    let events = Events::from_app(&app);
+    start_tunnel_launch_with(
+        arc,
+        state.logs.clone(),
+        state.secrets.clone(),
+        launch,
+        spawn_ssh,
+        TUNNEL_START_PROBE,
+        events,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn start_managed_tunnel(app: AppHandle, state: State<'_, AppState>, id: u64) -> Result<String, String> {
+    let _ = &state;
+    start_managed_tunnel_inner(app, id).await
+}
+
+fn new_adopted_tunnel_launch(
+    cfg: &serde_json::Value,
+    found: &TunnelProcess,
+) -> Result<TunnelLaunch, String> {
+    let primary = cfg.get("tunnel");
+    let delay_secs =
+        parse_u64_field(primary, "restart_delay_secs", 10, 1, 3600, "сек").unwrap_or(10);
+    let max_attempts =
+        parse_u64_field(primary, "restart_max_attempts", 0, 0, 1000, "попыток").unwrap_or(0);
+    if found.host.starts_with('-') {
+        return Err(format!("Некорректный SSH-хост туннеля: '{}'", found.host));
+    }
+    let launch = TunnelLaunch {
+        host: found.host.clone(),
+        port: found.ssh_port,
+        remote: found.remote_spec.clone(),
+        keepalive: found.keepalive_secs,
+        delay_secs,
+        max_attempts,
+    };
+    validate_launch_limits(
+        launch.port,
+        &launch.remote,
+        launch.keepalive,
+        launch.delay_secs,
+        launch.max_attempts,
+    )?;
+    Ok(launch)
 }
 
 #[tauri::command]
@@ -2234,75 +2710,122 @@ async fn adopt_tunnel(app: AppHandle, state: State<'_, AppState>, pid: u32) -> R
     if !is_pid_alive(pid) {
         return Err(format!("Процесс PID {} уже завершился", pid));
     }
-    let (delay_secs, max_attempts) = {
+
+    // Validate a potential new entry before killing the external process.
+    {
         let store = state.settings.lock().unwrap();
         let cfg = store.config();
-        let tunnel = cfg.get("tunnel");
-        (
-            parse_u64_field(tunnel, "restart_delay_secs", 10, 1, 3600, "сек").unwrap_or(10),
-            parse_u64_field(tunnel, "restart_max_attempts", 0, 0, 1000, "попыток").unwrap_or(0),
-        )
-    };
-    let launch = TunnelLaunch {
-        host: found.host,
-        port: found.ssh_port,
-        remote: found.remote_spec,
-        keepalive: found.keepalive_secs,
-        delay_secs,
-        max_attempts,
-    };
-    let started_at = Instant::now()
-        .checked_sub(Duration::from_secs(found.uptime_secs))
-        .unwrap_or_else(Instant::now);
-    let session_id = 1u64;
-    let arc = Arc::new(Mutex::new(TunnelState {
-        active: true,
-        starting: false,
-        started_at: Some(started_at),
-        launch: Some(launch.clone()),
-        adopted_pid: Some(pid),
-        adopted_origin: true,
-        session_id,
-        ..Default::default()
-    }));
-    {
-        let mut reg = state.tunnels.lock().unwrap();
-        let duplicate = reg.extra.iter().any(|t| {
-            let guard = t.state.lock().unwrap();
-            tunnel_pid_of(&guard) == Some(pid)
-        });
-        if duplicate {
-            return Err(format!("Процесс PID {} уже под управлением", pid));
+        if matches!(adopt_target_for_remote(cfg, &found), AdoptTarget::New) {
+            new_adopted_tunnel_launch(cfg, &found)?;
         }
-        reg.add(arc.clone(), launch.clone());
     }
+    terminate_adopted_pid(pid)
+        .await
+        .map_err(|e| format!("Не удалось остановить внешний процесс PID {}: {}", pid, e))?;
+
     let logger = state.logger();
-    logger.app(
-        "stderr",
-        format!("Туннель: взят под управление (PID {})", pid),
-    );
     let events = Events::from_app(&app);
-    tokio::spawn(tunnel_supervisor_with(
-        arc,
-        session_id,
-        spawn_ssh,
+    let reg_next_id = state.tunnels.lock().unwrap().next_id;
+    // Re-resolve and persist under one settings lock: a concurrent adopt of the
+    // same remote now sees the saved entry instead of creating a duplicate.
+    let (launch, extra_id, created_new_id) = {
+        let mut store = state.settings.lock().unwrap();
+        match adopt_target_for_remote(store.config(), &found) {
+            AdoptTarget::Primary => {
+                let launch = parse_tunnel_launch(store.config())?;
+                (launch, None, None)
+            }
+            AdoptTarget::Extra(id) => {
+                let saved = saved_tunnels(store.config())
+                    .into_iter()
+                    .find(|t| t.id == id)
+                    .ok_or_else(|| "Туннель не найден".to_string())?;
+                let launch = saved_tunnel_launch(&saved)?;
+                (launch, Some(id), None)
+            }
+            AdoptTarget::New => {
+                let launch = new_adopted_tunnel_launch(store.config(), &found)?;
+                let id = next_tunnel_id(store.config(), reg_next_id);
+                let saved_entry = ManagedTunnel {
+                    id,
+                    ssh_host: launch.host.clone(),
+                    ssh_port: launch.port,
+                    remote_spec: launch.remote.clone(),
+                    keepalive_secs: launch.keepalive,
+                    restart_delay_secs: launch.delay_secs,
+                    restart_max_attempts: launch.max_attempts,
+                    autostart: false,
+                };
+                store.upsert_saved_tunnel(&saved_entry, &logger, &events)?;
+                (launch, Some(id), Some(id))
+            }
+        }
+    };
+    let arc = match extra_id {
+        Some(id) => ensure_extra_entry(&state.tunnels, id, launch.clone()),
+        None => Arc::clone(&state.tunnel),
+    };
+    {
+        let guard = arc.lock().unwrap();
+        if guard.active || guard.child.is_some() || guard.adopted_pid.is_some() {
+            return Err("Туннель уже запущен".to_string());
+        }
+    }
+    match start_tunnel_launch_with(
+        arc.clone(),
+        state.logs.clone(),
+        state.secrets.clone(),
         launch,
-        logger,
-        events,
-        started_at,
-        None,
-        Arc::new(Mutex::new(None)),
-        Duration::from_secs(1),
-    ));
-    Ok(format!("Туннель взят под управление (PID {})", pid))
+        spawn_ssh,
+        TUNNEL_START_PROBE,
+        events.clone(),
+    )
+    .await
+    {
+        Ok(started) => {
+            let managed_pid = tunnel_pid_of(&arc.lock().unwrap());
+            Ok(match managed_pid {
+                Some(managed_pid) => format!("Туннель взят под управление (PID {})", managed_pid),
+                None => started,
+            })
+        }
+        Err(e) => {
+            let start_error = format!(
+                "Внешний процесс PID {} остановлен, но не удалось запустить управляемый туннель: {}",
+                pid, e
+            );
+            if let Some(id) = created_new_id {
+                let active = {
+                    let guard = arc.lock().unwrap();
+                    guard.active || guard.child.is_some() || guard.adopted_pid.is_some()
+                };
+                if !active {
+                    let rollback = {
+                        let mut store = state.settings.lock().unwrap();
+                        store.remove_saved_tunnel(id, &logger, &events)
+                    };
+                    if let Err(err) = rollback {
+                        return Err(format!(
+                            "{}; не удалось откатить сохранённую запись {}: {}",
+                            start_error, id, err
+                        ));
+                    }
+                    {
+                        let mut reg = state.tunnels.lock().unwrap();
+                        reg.extra.retain(|t| t.id != id);
+                    }
+                }
+            }
+            Err(start_error)
+        }
+    }
 }
 
 #[tauri::command]
 async fn stop_managed_tunnel(state: State<'_, AppState>, id: u64) -> Result<String, String> {
-    if id == 0 {
-        return Err("Основной туннель останавливается командой stop_tunnel".to_string());
-    }
-    let arc = {
+    let arc = if id == 0 {
+        Arc::clone(&state.tunnel)
+    } else {
         let reg = state.tunnels.lock().unwrap();
         reg.extra
             .iter()
@@ -2310,15 +2833,201 @@ async fn stop_managed_tunnel(state: State<'_, AppState>, id: u64) -> Result<Stri
             .map(|t| t.state.clone())
             .ok_or("Туннель не найден")?
     };
-    let was_active = stop_tunnel_state(&arc, true).await?;
+    let was_active = stop_tunnel_state(&arc, id != 0).await?;
+    if was_active {
+        Ok("Туннель остановлен".to_string())
+    } else {
+        Ok("Туннель не запущен".to_string())
+    }
+}
+
+#[tauri::command]
+async fn remove_managed_tunnel(app: AppHandle, state: State<'_, AppState>, id: u64) -> Result<String, String> {
+    if id == 0 {
+        return Err("Основной туннель удалить нельзя".to_string());
+    }
+    let entry = {
+        let reg = state.tunnels.lock().unwrap();
+        reg.extra
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| (t.state.clone(), t.launch.clone()))
+    };
+    let mut remote = None;
+    if let Some((arc, launch)) = &entry {
+        let guard = arc.lock().unwrap();
+        if guard.active || guard.child.is_some() || guard.adopted_pid.is_some() {
+            return Err("Нельзя удалить активный туннель: сначала остановите его".to_string());
+        }
+        drop(guard);
+        remote = Some(launch.remote.clone());
+    }
+    let cfg = state.settings.lock().unwrap().config().clone();
+    let saved = saved_tunnels(&cfg).into_iter().find(|t| t.id == id);
+    if entry.is_none() && saved.is_none() {
+        return Err("Туннель не найден".to_string());
+    }
+    if remote.is_none() {
+        remote = saved.as_ref().map(|t| t.remote_spec.clone());
+    }
+    if let Some(remote_spec) = remote {
+        let managed = collect_managed_pids(&state);
+        let scanned = scan_tunnel_processes_async()
+            .await
+            .map_err(|e| format!("Не удалось проверить запущенные туннели: {}", e))?;
+        let key = remote_listen_key(&remote_spec);
+        if scanned.iter().any(|p| {
+            !managed.contains(&p.pid) && remote_listen_key(&p.remote_spec) == key
+        }) {
+            return Err("Нельзя удалить туннель: он используется внешним ssh процессом".to_string());
+        }
+    }
+    // Stop runtime first, then persist config removal; keep the registry entry
+    // if either step fails so config and runtime stay coherent.
+    if let Some((arc, _)) = entry {
+        let _ = stop_tunnel_state(&arc, true).await?;
+    }
+    {
+        let logger = state.logger();
+        let events = Events::from_app(&app);
+        let mut store = state.settings.lock().unwrap();
+        if saved.is_some() {
+            store.remove_saved_tunnel(id, &logger, &events)?;
+        }
+    }
     {
         let mut reg = state.tunnels.lock().unwrap();
         reg.extra.retain(|t| t.id != id);
     }
-    if was_active {
-        Ok("Туннель остановлен".to_string())
+    Ok("Туннель удалён".to_string())
+}
+
+#[tauri::command]
+fn set_tunnel_autostart(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: u64,
+    enabled: bool,
+) -> Result<(), String> {
+    let logger = state.logger();
+    let events = Events::from_app(&app);
+    let mut store = state.settings.lock().unwrap();
+    if id == 0 {
+        store.set_primary_tunnel_autostart(enabled, &logger, &events)
     } else {
-        Ok("Туннель убран из менеджера".to_string())
+        store.set_saved_tunnel_autostart(id, enabled, &logger, &events)
+    }
+}
+
+#[tauri::command]
+fn set_basalt_autostart(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let logger = state.logger();
+    let events = Events::from_app(&app);
+    let mut store = state.settings.lock().unwrap();
+    store.set_config_bool("basalt_autostart", enabled, &logger, &events)
+}
+
+#[cfg(windows)]
+fn set_windows_run_autostart(enabled: bool, exe: &Path) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("reg");
+    hide_console_window(&mut cmd);
+    if enabled {
+        let value = format!("\"{}\"", exe.display());
+        cmd.args([
+            "add",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "BasaltManager",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &value,
+            "/f",
+        ]);
+    } else {
+        cmd.args([
+            "delete",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "BasaltManager",
+            "/f",
+        ]);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("Не удалось изменить автозапуск Windows: {}", e))?;
+    if status.success() {
+        return Ok(());
+    }
+    if enabled {
+        return Err("Не удалось записать автозапуск Windows в реестр".to_string());
+    }
+    // Delete fails when the value is already absent: that is a successful disable.
+    // If the value still exists after the failed delete, report the real failure.
+    let mut query = std::process::Command::new("reg");
+    hide_console_window(&mut query);
+    let present = query
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "BasaltManager",
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if present {
+        return Err("Не удалось удалить автозапуск Windows из реестра".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn apply_app_autostart(
+    enabled: bool,
+    previous: bool,
+    store: &mut SettingsStore,
+    logger: &Logger,
+    events: &Events,
+) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Не удалось определить путь приложения: {}", e))?;
+    set_windows_run_autostart(enabled, &exe)?;
+    if let Err(e) = store.set_config_bool("autostart_with_windows", enabled, logger, events) {
+        let _ = set_windows_run_autostart(previous, &exe);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_app_autostart(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let logger = state.logger();
+    let events = Events::from_app(&app);
+    let mut store = state.settings.lock().unwrap();
+    #[cfg(windows)]
+    {
+        let previous = store
+            .config()
+            .get("autostart_with_windows")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        apply_app_autostart(enabled, previous, &mut store, &logger, &events)
+    }
+    #[cfg(not(windows))]
+    {
+        if enabled {
+            return Err("Автозапуск приложения при входе в Windows поддерживается только на Windows".to_string());
+        }
+        store.set_config_bool("autostart_with_windows", enabled, &logger, &events)
     }
 }
 
@@ -5320,12 +6029,103 @@ fn migrate_candidate(
     Ok((cleaned, final_key))
 }
 
+/// Merge the settings form onto the stored config without losing saved-tunnel
+/// identity/autostart or the primary tunnel autostart flag when a partial form
+/// omits them.
+fn merge_saved_tunnels_for_form(base: Option<&serde_json::Value>, incoming: &serde_json::Value) -> Option<serde_json::Value> {
+    let inc = incoming.as_array()?;
+    let base_raw: Vec<serde_json::Value> = base
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let base_models: Vec<(usize, ManagedTunnel)> = base_raw
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| parse_saved_tunnel(v).map(|t| (i, t)))
+        .collect();
+    let mut max_id = base_raw
+        .iter()
+        .filter_map(|v| v.get("id").and_then(|v| v.as_u64()))
+        .max()
+        .unwrap_or(0);
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut replaced_base = HashSet::new();
+    for item in inc {
+        if item.as_object().is_none() {
+            continue;
+        }
+        let mut entry = item.clone();
+        let obj = entry.as_object_mut().unwrap();
+        let raw_id = obj.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+        let base_match = if raw_id > 0 && !seen_ids.contains(&raw_id) {
+            base_models.iter().find(|(_, t)| t.id == raw_id)
+        } else {
+            None
+        };
+        let id = if let Some((idx, _)) = base_match {
+            replaced_base.insert(*idx);
+            raw_id
+        } else {
+            max_id = max_id.wrapping_add(1);
+            let id = max_id;
+            obj.insert("id".to_string(), serde_json::json!(id));
+            id
+        };
+        if id > max_id {
+            max_id = id;
+        }
+        if !seen_ids.insert(id) {
+            continue;
+        }
+        if let Some((_, prev)) = base_match {
+            if obj.get("autostart").is_none() {
+                obj.insert("autostart".to_string(), serde_json::json!(prev.autostart));
+            }
+        } else if obj.get("autostart").is_none() {
+            obj.insert("autostart".to_string(), serde_json::json!(false));
+        }
+        out.push(entry);
+    }
+    // Preserve base entries element-wise, including malformed ones; only
+    // entries explicitly referenced by incoming are replaced.
+    for (idx, prev) in base_raw.into_iter().enumerate() {
+        if !replaced_base.contains(&idx) {
+            out.push(prev);
+        }
+    }
+    Some(serde_json::Value::Array(out))
+}
+
 fn merge_clean_settings(base: &serde_json::Value, incoming: &serde_json::Value) -> serde_json::Value {
     let mut out = base.clone();
     if let Some(inc) = incoming.as_object() {
         if let Some(obj) = out.as_object_mut() {
             for (k, v) in inc {
                 if k == "basalt_api_key" || k == "basalt_api_key_clear" {
+                    continue;
+                }
+                if k == "tunnel" {
+                    if let Some(inc_tunnel) = v.as_object() {
+                        if inc_tunnel.get("autostart").is_none() {
+                            if let Some(prev) = obj
+                                .get("tunnel")
+                                .and_then(|t| t.get("autostart"))
+                                .cloned()
+                            {
+                                let mut merged = inc_tunnel.clone();
+                                merged.insert("autostart".to_string(), prev);
+                                obj.insert(k.clone(), serde_json::Value::Object(merged));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if k == "tunnels" {
+                    if let Some(merged) = merge_saved_tunnels_for_form(obj.get("tunnels"), v) {
+                        obj.insert(k.clone(), merged);
+                        continue;
+                    }
                     continue;
                 }
                 obj.insert(k.clone(), v.clone());
@@ -5454,6 +6254,93 @@ impl SettingsStore {
 
     fn persist_config(&mut self, logger: &Logger, events: &Events) -> Result<(), String> {
         write_config_checked(&self.config_path, &self.config, logger, events)
+    }
+
+    fn mutate_config<F>(&mut self, logger: &Logger, events: &Events, f: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut serde_json::Value) -> Result<(), String>,
+    {
+        let previous = self.config.clone();
+        let mut next = if self.config.is_object() {
+            self.config.clone()
+        } else {
+            serde_json::json!({})
+        };
+        f(&mut next)?;
+        self.config = next;
+        if let Err(e) = self.persist_config(logger, events) {
+            self.config = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn set_config_bool(&mut self, key: &str, enabled: bool, logger: &Logger, events: &Events) -> Result<(), String> {
+        self.mutate_config(logger, events, |cfg| {
+            let obj = cfg.as_object_mut().ok_or("Конфиг повреждён")?;
+            obj.insert(key.to_string(), serde_json::Value::Bool(enabled));
+            Ok(())
+        })
+    }
+
+    fn set_primary_tunnel_autostart(&mut self, enabled: bool, logger: &Logger, events: &Events) -> Result<(), String> {
+        self.mutate_config(logger, events, |cfg| {
+            let obj = cfg.as_object_mut().ok_or("Конфиг повреждён")?;
+            let tunnel = obj
+                .entry("tunnel".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if !tunnel.is_object() {
+                *tunnel = serde_json::json!({});
+            }
+            tunnel
+                .as_object_mut()
+                .ok_or("Конфиг повреждён")?
+                .insert("autostart".to_string(), serde_json::Value::Bool(enabled));
+            Ok(())
+        })
+    }
+
+    fn set_saved_tunnel_autostart(&mut self, id: u64, enabled: bool, logger: &Logger, events: &Events) -> Result<(), String> {
+        self.mutate_config(logger, events, |cfg| {
+            let arr = tunnels_array_mut(cfg)?;
+            for item in arr.iter_mut() {
+                if parse_saved_tunnel(item).map(|t| t.id) == Some(id) {
+                    item.as_object_mut()
+                        .ok_or("Конфиг повреждён")?
+                        .insert("autostart".to_string(), serde_json::Value::Bool(enabled));
+                    return Ok(());
+                }
+            }
+            Err("Туннель не найден".to_string())
+        })
+    }
+
+    fn upsert_saved_tunnel(&mut self, tunnel: &ManagedTunnel, logger: &Logger, events: &Events) -> Result<(), String> {
+        self.mutate_config(logger, events, |cfg| {
+            let entry = serde_json::to_value(tunnel).map_err(|e| e.to_string())?;
+            let arr = tunnels_array_mut(cfg)?;
+            if let Some(slot) = arr
+                .iter_mut()
+                .find(|v| parse_saved_tunnel(v).map(|t| t.id) == Some(tunnel.id))
+            {
+                *slot = entry;
+            } else {
+                arr.push(entry);
+            }
+            Ok(())
+        })
+    }
+
+    fn remove_saved_tunnel(&mut self, id: u64, logger: &Logger, events: &Events) -> Result<(), String> {
+        self.mutate_config(logger, events, |cfg| {
+            let arr = tunnels_array_mut(cfg)?;
+            let before = arr.len();
+            arr.retain(|v| parse_saved_tunnel(v).map_or(true, |t| t.id != id));
+            if arr.len() == before {
+                return Err("Туннель не найден".to_string());
+            }
+            Ok(())
+        })
     }
 
     fn set_selected_model(&mut self, model_id: String, logger: &Logger, events: &Events) -> Result<(), String> {
@@ -5619,6 +6506,16 @@ impl SettingsStore {
                     None => serde_json::Value::Null,
                 },
             );
+            obj.entry("tunnels".to_string()).or_insert_with(|| serde_json::json!([]));
+            obj.entry("basalt_autostart".to_string()).or_insert_with(|| serde_json::json!(false));
+            obj.entry("autostart_with_windows".to_string()).or_insert_with(|| serde_json::json!(false));
+            let tunnel = obj.entry("tunnel".to_string()).or_insert_with(|| serde_json::json!({}));
+            if !tunnel.is_object() {
+                *tunnel = serde_json::json!({});
+            }
+            if let Some(t) = tunnel.as_object_mut() {
+                t.entry("autostart".to_string()).or_insert_with(|| serde_json::json!(false));
+            }
         }
         out
     }
@@ -9766,6 +10663,345 @@ Host other
         });
         assert_ne!(a, b);
         assert_eq!(reg.extra.len(), 2);
+        reg.add_with_id(0, Arc::new(Mutex::new(TunnelState::default())), TunnelLaunch {
+            host: "h".into(), port: 22, remote: "1:2:3:4".into(), keepalive: 30, delay_secs: 10, max_attempts: 0,
+        });
+        assert_eq!(reg.extra.len(), 2);
+        assert!(reg.extra.iter().all(|t| t.id > 0));
     }
 
+
+    #[test]
+    fn tunnel_config_defaults_backward_compatible_and_merge_preserves_autostart() {
+        let legacy = serde_json::json!({
+            "tunnel": {"ssh_host": "h", "remote_spec": "172.19.0.1:8090:127.0.0.1:8080"}
+        });
+        let t = config_tunnel(&legacy);
+        assert_eq!(t.ssh_port, 22);
+        assert_eq!(t.keepalive_secs, 30);
+        assert_eq!(t.restart_delay_secs, 10);
+        assert!(!t.autostart);
+        let empty = config_tunnel(&serde_json::json!({}));
+        assert_eq!(empty.ssh_port, 22);
+        assert!(!empty.autostart);
+
+        let saved: Vec<ManagedTunnel> = serde_json::from_value(serde_json::json!([
+            {"id": 7, "ssh_host": "h", "remote_spec": "172.19.0.1:8091:127.0.0.1:8080"}
+        ]))
+        .unwrap();
+        assert_eq!(saved[0].ssh_port, 22);
+        assert_eq!(saved[0].keepalive_secs, 30);
+        assert_eq!(saved[0].restart_delay_secs, 10);
+        assert!(!saved[0].autostart);
+
+        let flags: AutostartFlags = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!flags.basalt_autostart);
+        assert!(!flags.autostart_with_windows);
+
+        let base = serde_json::json!({
+            "tunnel": {"ssh_host": "h", "autostart": true},
+            "tunnels": [{"id": 4, "ssh_host": "h", "remote_spec": "1.2.3.4:1:127.0.0.1:2", "autostart": true}],
+            "basalt_autostart": true,
+            "autostart_with_windows": true,
+        });
+        let incoming = serde_json::json!({
+            "tunnel": {"ssh_host": "h2"},
+            "tunnels": [{"id": 4, "ssh_host": "h", "remote_spec": "1.2.3.4:1:127.0.0.1:2"}],
+            "basalt_autostart": false,
+        });
+        let merged = merge_clean_settings(&base, &incoming);
+        assert_eq!(merged["tunnel"]["autostart"], true);
+        assert_eq!(merged["tunnel"]["ssh_host"], "h2");
+        assert_eq!(merged["tunnels"][0]["id"], 4);
+        assert_eq!(merged["tunnels"][0]["autostart"], true);
+        assert_eq!(merged["basalt_autostart"], false);
+        assert_eq!(merged["autostart_with_windows"], true);
+    }
+
+    #[test]
+    fn settings_store_persists_tunnel_and_app_autostart() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(1);
+        let dir = test_dir(&format!("autostart-persist-{}", SEQ.fetch_add(1, Ordering::SeqCst)));
+        let cfg_path = dir.join("config.json");
+        let sec_path = dir.join("api_key");
+        let logger = test_logger();
+        let events = Events::noop();
+        let mut store = SettingsStore::load(&cfg_path, &sec_path, &logger);
+        store.set_primary_tunnel_autostart(true, &logger, &events).unwrap();
+        store.set_config_bool("basalt_autostart", true, &logger, &events).unwrap();
+        store.set_config_bool("autostart_with_windows", true, &logger, &events).unwrap();
+        let saved = ManagedTunnel {
+            id: 3,
+            ssh_host: "h".into(),
+            ssh_port: 2222,
+            remote_spec: "1.2.3.4:8090:127.0.0.1:8080".into(),
+            keepalive_secs: 15,
+            restart_delay_secs: 5,
+            restart_max_attempts: 2,
+            autostart: true,
+        };
+        store.upsert_saved_tunnel(&saved, &logger, &events).unwrap();
+        let view = store.settings_view();
+        assert_eq!(view["tunnel"]["autostart"], true);
+        assert_eq!(view["tunnels"][0]["id"], 3);
+        assert_eq!(view["tunnels"][0]["autostart"], true);
+        assert_eq!(view["basalt_autostart"], true);
+        assert_eq!(view["autostart_with_windows"], true);
+        store.set_saved_tunnel_autostart(3, false, &logger, &events).unwrap();
+        drop(store);
+
+        let reloaded = SettingsStore::load(&cfg_path, &sec_path, &logger);
+        let cfg = reloaded.config();
+        assert!(primary_autostart(cfg));
+        let flags: AutostartFlags = serde_json::from_value(cfg.clone()).unwrap();
+        assert!(flags.basalt_autostart);
+        assert!(flags.autostart_with_windows);
+        let saved = saved_tunnels(cfg);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, 3);
+        assert!(!saved[0].autostart);
+        assert_eq!(saved[0].restart_delay_secs, 5);
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn restore_saved_tunnels_preserves_ids_and_avoids_collisions() {
+        let cfg = serde_json::json!({"tunnels": [
+            {"id": 3, "ssh_host": "h", "ssh_port": 2222, "remote_spec": "1.2.3.4:8090:127.0.0.1:8080"},
+            {"id": 7, "ssh_host": "h", "remote_spec": "1.2.3.4:8091:127.0.0.1:8080", "autostart": true},
+            {"id": 7, "ssh_host": "h", "remote_spec": "1.2.3.4:8092:127.0.0.1:8080"}
+        ]});
+        let mut reg = TunnelRegistry::default();
+        reg.next_id = 5;
+        restore_saved_tunnels(&mut reg, &cfg, &test_logger());
+        assert_eq!(reg.extra.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3, 7]);
+        assert_eq!(reg.extra[1].launch.remote, "1.2.3.4:8091:127.0.0.1:8080");
+        assert!(reg.next_id >= 7);
+        let new_id = reg.add(
+            Arc::new(Mutex::new(TunnelState::default())),
+            TunnelLaunch {
+                host: "h".into(),
+                port: 22,
+                remote: "1.2.3.4:8093:127.0.0.1:8080".into(),
+                keepalive: 30,
+                delay_secs: 10,
+                max_attempts: 0,
+            },
+        );
+        assert!(new_id > 7);
+        let saved = saved_tunnels(&cfg);
+        assert_eq!(next_saved_tunnel_id(&saved, reg.next_id), new_id + 1);
+    }
+
+    fn fake_tunnel_process(pid: u32, remote: &str, uptime_secs: u64) -> TunnelProcess {
+        TunnelProcess {
+            pid,
+            host: "h".into(),
+            ssh_port: 22,
+            remote_spec: remote.into(),
+            keepalive_secs: 30,
+            uptime_secs,
+        }
+    }
+
+    #[test]
+    fn adopt_target_matches_primary_saved_or_new_by_listen_key() {
+        let cfg = serde_json::json!({
+            "tunnel": {"ssh_host": "h", "remote_spec": "10.0.0.1:8090:127.0.0.1:80"},
+            "tunnels": [{"id": 2, "ssh_host": "h", "remote_spec": "10.0.0.1:8091:127.0.0.1:80"}]
+        });
+        assert_eq!(
+            adopt_target_for_remote(&cfg, &fake_tunnel_process(1, "10.0.0.1:8090:9.9.9.9:22", 5)),
+            AdoptTarget::Primary
+        );
+        assert_eq!(
+            adopt_target_for_remote(&cfg, &fake_tunnel_process(1, "10.0.0.1:8091:9.9.9.9:22", 5)),
+            AdoptTarget::Extra(2)
+        );
+        assert_eq!(
+            adopt_target_for_remote(&cfg, &fake_tunnel_process(1, "10.0.0.1:8092:9.9.9.9:22", 5)),
+            AdoptTarget::New
+        );
+    }
+
+    #[test]
+    fn list_dedup_merges_orphan_into_matching_inactive_managed_entry() {
+        let mut tunnels = vec![
+            serde_json::json!({"id": 0, "pid": null, "remote_spec": "10.0.0.1:8090:127.0.0.1:80"}),
+            serde_json::json!({"id": 1, "pid": 1234, "remote_spec": "10.0.0.1:8091:127.0.0.1:80"}),
+        ];
+        let mut managed = HashSet::new();
+        managed.insert(1234u32);
+        let scanned = vec![
+            fake_tunnel_process(10, "10.0.0.1:8090:1.2.3.4:22", 5),
+            fake_tunnel_process(11, "10.0.0.1:8091:1.2.3.4:22", 6),
+            fake_tunnel_process(12, "10.0.0.1:8092:1.2.3.4:22", 7),
+            fake_tunnel_process(1234, "10.0.0.1:8091:1.2.3.4:22", 8),
+        ];
+        merge_external_into_managed(&mut tunnels, scanned, &managed);
+        assert_eq!(tunnels.len(), 4);
+        assert_eq!(tunnels[0]["external_pid"], 10);
+        assert_eq!(tunnels[0]["external_uptime_secs"], 5);
+        assert!(tunnels[1].get("external_pid").is_none());
+        assert_eq!(tunnels[2]["pid"], 11);
+        assert_eq!(tunnels[3]["pid"], 12);
+    }
+
+    #[test]
+    fn startup_plan_selects_basalt_and_autostart_tunnels_only() {
+        let cfg = serde_json::json!({
+            "basalt_autostart": true,
+            "tunnel": {
+                "ssh_host": "h",
+                "remote_spec": "1.2.3.4:8090:127.0.0.1:80",
+                "autostart": true
+            },
+            "tunnels": [
+                {"id": 2, "ssh_host": "h", "remote_spec": "1.2.3.4:8091:127.0.0.1:80", "autostart": true},
+                {"id": 3, "ssh_host": "h", "remote_spec": "1.2.3.4:8092:127.0.0.1:80", "autostart": false}
+            ]
+        });
+        let (basalt, plan) = startup_tunnel_plan(&cfg);
+        assert!(basalt);
+        assert_eq!(plan, vec![StartupTunnel::Primary, StartupTunnel::Saved(2)]);
+        let invalid = serde_json::json!({
+            "tunnel": {"remote_spec": "1.2.3.4:8090:127.0.0.1:80", "autostart": true}
+        });
+        assert!(startup_tunnel_plan(&invalid).1.is_empty());
+        assert_eq!(startup_tunnel_plan(&serde_json::json!({})), (false, vec![]));
+    }
+
+    #[test]
+    fn saved_tunnels_preserve_malformed_entries_on_rewrite_and_merge() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(1);
+        let dir = test_dir(&format!("malformed-tunnels-{}", SEQ.fetch_add(1, Ordering::SeqCst)));
+        let cfg_path = dir.join("config.json");
+        let sec_path = dir.join("api_key");
+        let logger = test_logger();
+        let events = Events::noop();
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({"tunnels": [
+                {"id": 2, "ssh_host": "h", "remote_spec": "1.2.3.4:8090:127.0.0.1:80"},
+                {"id": 5, "broken": true},
+                "garbage"
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let mut store = SettingsStore::load(&cfg_path, &sec_path, &logger);
+        assert_eq!(
+            saved_tunnels(store.config()).iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        let entry = ManagedTunnel {
+            id: 6,
+            ssh_host: "h".into(),
+            ssh_port: 22,
+            remote_spec: "1.2.3.4:8091:127.0.0.1:80".into(),
+            keepalive_secs: 30,
+            restart_delay_secs: 10,
+            restart_max_attempts: 0,
+            autostart: false,
+        };
+        store.upsert_saved_tunnel(&entry, &logger, &events).unwrap();
+        store.set_saved_tunnel_autostart(6, true, &logger, &events).unwrap();
+        store.remove_saved_tunnel(2, &logger, &events).unwrap();
+        let raw = store.config()["tunnels"].as_array().unwrap();
+        assert!(raw.iter().any(|v| v.get("id") == Some(&serde_json::json!(5))));
+        assert!(raw.iter().any(|v| v == "garbage"));
+        let ids: Vec<u64> = saved_tunnels(store.config()).iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![6]);
+        assert_eq!(next_tunnel_id(store.config(), 0), 7);
+        drop(store);
+
+        let base = serde_json::json!([
+            {"id": 2, "ssh_host": "h", "remote_spec": "1.2.3.4:8090:127.0.0.1:80", "autostart": true},
+            {"id": 5, "broken": true},
+            {"id": 3, "ssh_host": "h", "remote_spec": "1.2.3.4:8092:127.0.0.1:80", "autostart": true}
+        ]);
+        let incoming = serde_json::json!([
+            {"id": 2, "ssh_host": "h2", "remote_spec": "1.2.3.4:8090:127.0.0.1:80"},
+            {"id": 999, "ssh_host": "h9", "remote_spec": "1.2.3.4:8099:127.0.0.1:80"},
+            {"id": 0, "ssh_host": "h0", "remote_spec": "1.2.3.4:8098:127.0.0.1:80"}
+        ]);
+        let merged = merge_saved_tunnels_for_form(Some(&base), &incoming).unwrap();
+        let arr = merged.as_array().unwrap();
+        assert_eq!(arr[0]["id"], 2);
+        assert_eq!(arr[0]["ssh_host"], "h2");
+        assert_eq!(arr[0]["autostart"], true);
+        assert_eq!(arr[1]["id"], 6);
+        assert_eq!(arr[2]["id"], 7);
+        assert!(arr.iter().all(|v| v.get("id") != Some(&serde_json::json!(999))));
+        assert!(arr.iter().any(|v| v.get("id") == Some(&serde_json::json!(5))));
+        assert!(arr.iter().any(|v| v.get("id") == Some(&serde_json::json!(3))));
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn adopt_target_falls_back_to_new_when_matched_entry_is_invalid() {
+        let cfg = serde_json::json!({
+            "tunnel": {"remote_spec": "10.0.0.1:8090:127.0.0.1:80"},
+            "tunnels": [{"id": 2, "ssh_host": "-bad", "remote_spec": "10.0.0.1:8091:127.0.0.1:80"}]
+        });
+        assert_eq!(
+            adopt_target_for_remote(&cfg, &fake_tunnel_process(1, "10.0.0.1:8090:9.9.9.9:22", 5)),
+            AdoptTarget::New
+        );
+        assert_eq!(
+            adopt_target_for_remote(&cfg, &fake_tunnel_process(1, "10.0.0.1:8091:9.9.9.9:22", 5)),
+            AdoptTarget::New
+        );
+    }
+
+    #[test]
+    fn saved_tunnels_ignore_zero_and_missing_ids_but_preserve_raw_entries() {
+        let cfg = serde_json::json!({
+            "tunnels": [
+                {"ssh_host": "h", "remote_spec": "10.0.0.1:8090:127.0.0.1:80"},
+                {"id": 0, "ssh_host": "h", "remote_spec": "10.0.0.1:8091:127.0.0.1:80"},
+                {"id": 4, "ssh_host": "h", "remote_spec": "10.0.0.1:8092:127.0.0.1:80"}
+            ]
+        });
+        assert_eq!(saved_tunnels(&cfg).iter().map(|t| t.id).collect::<Vec<_>>(), vec![4]);
+        assert!(parse_saved_tunnel(&cfg["tunnels"][0]).is_none());
+        assert!(parse_saved_tunnel(&cfg["tunnels"][1]).is_none());
+        assert_eq!(
+            adopt_target_for_remote(&cfg, &fake_tunnel_process(1, "10.0.0.1:8091:9.9.9.9:22", 5)),
+            AdoptTarget::New
+        );
+        assert_eq!(
+            adopt_target_for_remote(&cfg, &fake_tunnel_process(1, "10.0.0.1:8092:9.9.9.9:22", 5)),
+            AdoptTarget::Extra(4)
+        );
+        let incoming = serde_json::json!([
+            {"id": 0, "ssh_host": "h0", "remote_spec": "10.0.0.1:8093:127.0.0.1:80"}
+        ]);
+        let merged = merge_saved_tunnels_for_form(Some(&cfg["tunnels"]), &incoming).unwrap();
+        let arr = merged.as_array().unwrap();
+        assert_eq!(arr[0]["id"], 5);
+        assert!(arr.iter().any(|v| v.get("id") == Some(&serde_json::json!(0))));
+        assert!(arr.iter().any(|v| v.get("id").is_none() && v.get("ssh_host") == Some(&serde_json::json!("h"))));
+        assert!(arr.iter().any(|v| v.get("id") == Some(&serde_json::json!(4))));
+    }
+
+    #[test]
+    fn new_adopted_tunnel_launch_uses_primary_defaults_and_rejects_bad_host() {
+        let cfg = serde_json::json!({
+            "tunnel": {"restart_delay_secs": 15, "restart_max_attempts": 3}
+        });
+        let found = fake_tunnel_process(1, "10.0.0.1:8090:127.0.0.1:80", 5);
+        let launch = new_adopted_tunnel_launch(&cfg, &found).unwrap();
+        assert_eq!(launch.delay_secs, 15);
+        assert_eq!(launch.max_attempts, 3);
+        assert_eq!(launch.remote, "10.0.0.1:8090:127.0.0.1:80");
+        let mut bad = found.clone();
+        bad.host = "-bad".into();
+        assert!(new_adopted_tunnel_launch(&cfg, &bad).is_err());
+        bad.host = "h".into();
+        bad.ssh_port = 0;
+        assert!(new_adopted_tunnel_launch(&cfg, &bad).is_err());
+    }
 }

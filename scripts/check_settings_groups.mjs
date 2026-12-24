@@ -77,6 +77,17 @@ assert.deepEqual(computeGroupDirty(changedLaunch, base), {
 const changedModels = buildSettingsValues({ ...baseInput, settings: { ...baseInput.settings, models_dir: "/m" } });
 assert.equal(computeGroupDirty(changedModels, base).models, true);
 
+const changedBasaltAutostart = buildSettingsValues({
+  ...baseInput,
+  settings: { ...baseInput.settings, basalt_autostart: true },
+});
+assert.equal(computeGroupDirty(changedBasaltAutostart, base).launch, true);
+const changedAppAutostart = buildSettingsValues({
+  ...baseInput,
+  settings: { ...baseInput.settings, autostart_with_windows: true },
+});
+assert.equal(computeGroupDirty(changedAppAutostart, base).launch, true);
+
 // API key input and clear flag mark the advanced group dirty.
 assert.equal(computeGroupDirty(base, base, "sk-new", false).advanced, true);
 assert.equal(computeGroupDirty(base, base, "", true).advanced, true);

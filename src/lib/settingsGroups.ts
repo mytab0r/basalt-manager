@@ -19,6 +19,8 @@ export interface SettingsValues {
   basalt_config_file: string;
   basalt_env_path: string;
   basalt_extra_args: string;
+  basalt_autostart: string;
+  autostart_with_windows: string;
   models_dir: string;
   basalt_url: string;
   "tunnel.ssh_host": string;
@@ -35,6 +37,8 @@ export const FIELD_GROUP: Record<SettingsField, SettingsGroupId> = {
   basalt_path: "launch",
   basalt_config_dir: "launch",
   basalt_config_file: "launch",
+  basalt_autostart: "launch",
+  autostart_with_windows: "launch",
   basalt_env_path: "advanced",
   basalt_extra_args: "advanced",
   basalt_api_key: "advanced",
@@ -50,7 +54,13 @@ export const FIELD_GROUP: Record<SettingsField, SettingsGroupId> = {
 };
 
 export const GROUP_FIELDS: Record<SettingsGroupId, SettingsField[]> = {
-  launch: ["basalt_path", "basalt_config_dir", "basalt_config_file"],
+  launch: [
+    "basalt_path",
+    "basalt_config_dir",
+    "basalt_config_file",
+    "basalt_autostart",
+    "autostart_with_windows",
+  ],
   tunnel: [
     "tunnel.ssh_host",
     "tunnel.ssh_port",
@@ -75,6 +85,8 @@ export interface SettingsValuesInput {
     basalt_config_file?: string;
     basalt_env_path?: string;
     basalt_extra_args?: string;
+    basalt_autostart?: boolean;
+    autostart_with_windows?: boolean;
     models_dir?: string;
     basalt_url?: string;
   };
@@ -96,6 +108,8 @@ export function buildSettingsValues(input: SettingsValuesInput): SettingsValues 
     basalt_config_file: s.basalt_config_file ?? "",
     basalt_env_path: s.basalt_env_path ?? "",
     basalt_extra_args: s.basalt_extra_args ?? "",
+    basalt_autostart: String(s.basalt_autostart ?? false),
+    autostart_with_windows: String(s.autostart_with_windows ?? false),
     models_dir: s.models_dir ?? "",
     basalt_url: s.basalt_url ?? "",
     "tunnel.ssh_host": input.tunnel.ssh_host,
