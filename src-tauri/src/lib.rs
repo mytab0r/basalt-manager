@@ -4496,7 +4496,8 @@ fn basalt_recommendations(
         };
         let mut notes = vec![format!("Файл: {}.", pack.file)];
         if offloaded_gb > 0.5 {
-            notes.push(format!("Часть экспертов (~{:.1} GB) выгружается в RAM.", offloaded_gb));
+            let part = if model.moe { "экспертов" } else { "весов" };
+            notes.push(format!("Часть {part} (~{:.1} GB) выгружается в RAM.", offloaded_gb));
         }
         if estimated_tps.is_some() {
             notes.push(if offloaded_gb > 0.5 {
@@ -11430,6 +11431,9 @@ Host other
         assert_eq!(qwen["estimated_tps"], 152.6);
         assert_eq!(qwen["format"], "basalt");
         assert!(qwen["notes"][0].as_str().unwrap().contains("STQ-2.750bpw-12GB.basalt"));
+        assert!(qwen["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("Часть экспертов (~4.2 GB)")));
+        let muse = &recs[1];
+        assert!(muse["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("Часть весов (~1.4 GB)")));
         assert!(recs.iter().all(|r| r["name"] != "Qwen3.8-27B: NVFP4"));
     }
 
