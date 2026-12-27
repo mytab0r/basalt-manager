@@ -108,6 +108,7 @@ interface LlmfitSystem {
 interface LlmfitModel {
   name: string;
   provider?: string;
+  parameter_count?: string;
   params_b?: number;
   context_length?: number;
   usable_context?: number;
@@ -118,8 +119,12 @@ interface LlmfitModel {
   estimated_tps?: number;
   runtime_label?: string;
   best_quant?: string;
+  disk_size_gb?: number;
+  format?: string;
+  is_moe?: boolean;
   memory_required_gb?: number;
   memory_available_gb?: number;
+  total_memory_gb?: number;
   utilization_pct?: number;
   notes?: string[];
   use_case?: string;
@@ -2417,7 +2422,7 @@ function App() {
                       <div className="flex-1 min-w-0">
                         <span className="text-sm truncate block">{model.name}</span>
                         {model.size_bytes > 0 && (
-                          <span className="text-xs text-muted">{formatBytes(model.size_bytes)}</span>
+                          <span className="text-xs text-muted">Веса: {formatBytes(model.size_bytes)}</span>
                         )}
                       </div>
                       {displayedModel === model.name ? (
@@ -2518,29 +2523,45 @@ function App() {
                 </div>
               ) : (
                 <div className="flex flex-col gap-2">
-                  {recommendations.map((m, i) => (
-                    <div key={`${m.name}-${i}`} className="rounded-md border border-edge bg-sunken p-3 flex flex-col gap-1.5">
-                      <div className="flex items-start justify-between gap-2">
-                        <p className="text-sm font-medium break-words min-w-0">{m.name}</p>
-                        {(m.fit_label || m.fit_level) && (
-                          <Badge variant={(m.fit_level ?? "").toLowerCase() === "perfect" ? "success" : (m.fit_level ?? "").toLowerCase() === "good" ? "neutral" : "warning"}>
-                            {m.fit_label ?? m.fit_level}
-                          </Badge>
+                  {recommendations.map((m, i) => {
+                    const paramsLabel = m.parameter_count ?? (typeof m.params_b === "number" ? `${m.params_b}B` : undefined);
+                    const ramGb = typeof m.total_memory_gb === "number" && typeof m.memory_required_gb === "number" ? m.total_memory_gb - m.memory_required_gb : 0;
+                    return (
+                      <div key={`${m.name}-${i}`} className="rounded-md border border-edge bg-sunken p-3 flex flex-col gap-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="text-sm font-medium break-words min-w-0">{m.name}</p>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {m.format === "basalt" && <Badge variant="neutral">Basalt</Badge>}
+                            {(m.fit_label || m.fit_level) && (
+                              <Badge variant={(m.fit_level ?? "").toLowerCase() === "perfect" ? "success" : (m.fit_level ?? "").toLowerCase() === "good" ? "neutral" : "warning"}>
+                                {m.fit_label ?? m.fit_level}
+                              </Badge>
+                            )}
+                          </div>
+                        </div>
+                        <p className="text-xs text-muted flex flex-wrap gap-x-3 gap-y-1">
+                          {paramsLabel && <span>Параметры: {paramsLabel}</span>}
+                          {typeof m.disk_size_gb === "number" && <span>Веса: {m.disk_size_gb.toFixed(1)} GB</span>}
+                          {m.best_quant && <span>Квантизация: {m.best_quant}</span>}
+                          {typeof m.estimated_tps === "number" && <span>~{m.estimated_tps.toFixed(1)} tok/s</span>}
+                          {typeof m.total_memory_gb === "number" ? (
+                            <span>
+                              Память: {m.total_memory_gb.toFixed(1)} GB
+                              {ramGb > 0.05 ? ` (в RAM ${ramGb.toFixed(1)} GB)` : ""}
+                            </span>
+                          ) : typeof m.memory_required_gb === "number" ? (
+                            <span>Память: {m.memory_required_gb.toFixed(1)} GB</span>
+                          ) : null}
+                          {typeof m.usable_context === "number" && <span>Контекст: {m.usable_context.toLocaleString("ru-RU")}</span>}
+                          {m.runtime_label && <span>Runtime: {m.runtime_label}</span>}
+                          {typeof m.score === "number" && <span>Оценка: {m.score.toFixed(0)}</span>}
+                        </p>
+                        {Array.isArray(m.notes) && m.notes.length > 0 && (
+                          <p className="text-xs text-muted break-words">{m.notes.join(". ")}</p>
                         )}
                       </div>
-                      <p className="text-xs text-muted flex flex-wrap gap-x-3 gap-y-1">
-                        {m.best_quant && <span>Квантизация: {m.best_quant}</span>}
-                        {typeof m.estimated_tps === "number" && <span>~{m.estimated_tps.toFixed(1)} tok/s</span>}
-                        {typeof m.memory_required_gb === "number" && <span>Память: {m.memory_required_gb.toFixed(1)} GB</span>}
-                        {typeof m.usable_context === "number" && <span>Контекст: {m.usable_context.toLocaleString("ru-RU")}</span>}
-                        {m.runtime_label && <span>Runtime: {m.runtime_label}</span>}
-                        {typeof m.score === "number" && <span>Оценка: {m.score.toFixed(0)}</span>}
-                      </p>
-                      {Array.isArray(m.notes) && m.notes.length > 0 && (
-                        <p className="text-xs text-muted break-words">{m.notes.join(". ")}</p>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -3922,7 +3943,7 @@ function ModelFilePicker({
                   <span className="flex-1 min-w-0">
                     <span className="block text-sm text-ink break-all">{file.rfilename}</span>
                     <span className="block text-xs text-muted">
-                      {file.size_bytes > 0 ? formatBytes(file.size_bytes) : "размер неизвестен"}
+                      Веса: {file.size_bytes > 0 ? formatBytes(file.size_bytes) : "размер неизвестен"}
                     </span>
                   </span>
                 </button>
