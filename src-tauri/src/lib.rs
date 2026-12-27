@@ -4309,6 +4309,232 @@ async fn get_hardware_profile() -> Result<serde_json::Value, String> {
     run_llmfit_json(&["system", "--json"]).await
 }
 
+struct BasaltPackSpec {
+    file: &'static str,
+    quant: &'static str,
+    weights_gb: f64,
+    loaded_gb: f64,
+    min_vram_gb: f64,
+    context: u32,
+    rank: u8,
+    ref_tps: Option<f64>,
+}
+
+struct BasaltModelSpec {
+    name: &'static str,
+    param_count: Option<&'static str>,
+    params_b: Option<f64>,
+    multimodal: bool,
+    moe: bool,
+    packs: &'static [BasaltPackSpec],
+}
+
+// shortcut: статический каталог паков Basalt (файлы с Hugging Face, loaded_gb из доков Basalt); обновлять при новых релизах.
+const BASALT_MODELS: &[BasaltModelSpec] = &[
+    BasaltModelSpec {
+        name: "Qwen4-35B-A3B",
+        param_count: Some("35B"),
+        params_b: Some(35.0),
+        multimodal: true,
+        moe: true,
+        packs: &[
+            BasaltPackSpec { file: "Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt", quant: "STQ 2.000 bpw (6-8 GB)", weights_gb: 24.48, loaded_gb: 13.05, min_vram_gb: 6.0, context: 32768, rank: 10, ref_tps: Some(369.0) },
+            BasaltPackSpec { file: "Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt", quant: "STQ 2.500 bpw (8 GB)", weights_gb: 26.50, loaded_gb: 15.06, min_vram_gb: 8.0, context: 32768, rank: 20, ref_tps: Some(369.0) },
+            BasaltPackSpec { file: "Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt", quant: "STQ 2.750 bpw (12 GB)", weights_gb: 27.50, loaded_gb: 16.06, min_vram_gb: 12.0, context: 131072, rank: 30, ref_tps: Some(407.0) },
+            BasaltPackSpec { file: "Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt", quant: "STQ 3.000 bpw (16 GB)", weights_gb: 28.51, loaded_gb: 17.07, min_vram_gb: 16.0, context: 262144, rank: 40, ref_tps: Some(407.0) },
+            BasaltPackSpec { file: "Qwen4-35B-A3B-NVFP4.basalt", quant: "NVFP4", weights_gb: 34.38, loaded_gb: 22.86, min_vram_gb: 16.0, context: 131072, rank: 45, ref_tps: Some(407.0) },
+            BasaltPackSpec { file: "Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt", quant: "STQ 4.000 bpw (24 GB)", weights_gb: 32.54, loaded_gb: 21.10, min_vram_gb: 24.0, context: 262144, rank: 55, ref_tps: Some(407.0) },
+            BasaltPackSpec { file: "Qwen4-35B-A3B-MXFP8.basalt", quant: "MXFP8", weights_gb: 61.87, loaded_gb: 50.35, min_vram_gb: 48.0, context: 262144, rank: 60, ref_tps: None },
+        ],
+    },
+    BasaltModelSpec {
+        name: "Muse-Glimmer-1.5-30B",
+        param_count: Some("30B"),
+        params_b: Some(30.0),
+        multimodal: true,
+        moe: false,
+        packs: &[
+            BasaltPackSpec { file: "Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt", quant: "STQ 2.00 bpw", weights_gb: 11.74, loaded_gb: 11.74, min_vram_gb: 12.0, context: 131072, rank: 10, ref_tps: Some(90.0) },
+            BasaltPackSpec { file: "Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt", quant: "STQ 2.50 bpw", weights_gb: 13.31, loaded_gb: 13.31, min_vram_gb: 12.0, context: 131072, rank: 20, ref_tps: Some(90.0) },
+            BasaltPackSpec { file: "Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt", quant: "STQ 3.00 bpw", weights_gb: 14.88, loaded_gb: 14.88, min_vram_gb: 16.0, context: 131072, rank: 30, ref_tps: Some(245.0) },
+            BasaltPackSpec { file: "Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt", quant: "STQ 3.50 bpw", weights_gb: 16.45, loaded_gb: 16.45, min_vram_gb: 24.0, context: 262144, rank: 40, ref_tps: Some(245.0) },
+            BasaltPackSpec { file: "Muse-Glimmer-1.5-30B-NVFP4.basalt", quant: "NVFP4", weights_gb: 19.31, loaded_gb: 19.31, min_vram_gb: 24.0, context: 262144, rank: 50, ref_tps: Some(245.0) },
+        ],
+    },
+    BasaltModelSpec {
+        name: "Qwen3.8-27B",
+        param_count: Some("27B"),
+        params_b: Some(27.0),
+        multimodal: true,
+        moe: false,
+        packs: &[
+            BasaltPackSpec { file: "Qwen3.8-27B-QUASAR-NVFP4.basalt", quant: "NVFP4", weights_gb: 21.15, loaded_gb: 21.15, min_vram_gb: 24.0, context: 131072, rank: 10, ref_tps: Some(228.0) },
+        ],
+    },
+    BasaltModelSpec {
+        name: "Gemma-4-26B-A4B",
+        param_count: Some("26B"),
+        params_b: Some(26.0),
+        multimodal: true,
+        moe: true,
+        packs: &[
+            BasaltPackSpec { file: "Gemma-4-26B-A4B-it-NVFP4-F8.basalt", quant: "NVFP4-F8", weights_gb: 18.43, loaded_gb: 18.43, min_vram_gb: 16.0, context: 262144, rank: 10, ref_tps: Some(409.0) },
+        ],
+    },
+    BasaltModelSpec {
+        name: "Gemma-4-12B",
+        param_count: Some("12B"),
+        params_b: Some(12.0),
+        multimodal: false,
+        moe: false,
+        packs: &[
+            BasaltPackSpec { file: "Gemma-4-12B-it-F8.basalt", quant: "F8", weights_gb: 14.39, loaded_gb: 14.39, min_vram_gb: 16.0, context: 131072, rank: 10, ref_tps: Some(241.0) },
+        ],
+    },
+    BasaltModelSpec {
+        name: "Gemma-4-31B",
+        param_count: Some("31B"),
+        params_b: Some(31.0),
+        multimodal: true,
+        moe: false,
+        packs: &[
+            BasaltPackSpec { file: "Gemma-4-31B-it-NVFP4-F8.basalt", quant: "NVFP4-F8", weights_gb: 26.13, loaded_gb: 26.13, min_vram_gb: 32.0, context: 131072, rank: 10, ref_tps: Some(145.0) },
+        ],
+    },
+    BasaltModelSpec {
+        name: "Mistral-5-Nano",
+        param_count: Some("95B"),
+        params_b: Some(95.0),
+        multimodal: true,
+        moe: true,
+        packs: &[
+            BasaltPackSpec { file: "Mistral-5-Nano-Preview-MXFP4.basalt", quant: "MXFP4", weights_gb: 59.21, loaded_gb: 59.21, min_vram_gb: 16.0, context: 262144, rank: 10, ref_tps: Some(386.0) },
+        ],
+    },
+    BasaltModelSpec {
+        name: "Inkling-2-Mini",
+        param_count: None,
+        params_b: None,
+        multimodal: true,
+        moe: true,
+        packs: &[
+            BasaltPackSpec { file: "Inkling-2-Mini-NVFP4-MX8.basalt", quant: "NVFP4-MX8", weights_gb: 19.61, loaded_gb: 19.61, min_vram_gb: 16.0, context: 262144, rank: 10, ref_tps: Some(321.0) },
+        ],
+    },
+];
+
+fn basalt_blackwell_system(system: &serde_json::Value) -> bool {
+    if system["backend"].as_str() != Some("CUDA") {
+        return false;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    if let Some(n) = system["gpu_name"].as_str() {
+        names.push(n);
+    }
+    if let Some(gpus) = system["gpus"].as_array() {
+        names.extend(gpus.iter().filter_map(|g| g["name"].as_str()));
+    }
+    const PATTERNS: [&str; 11] = [
+        "rtx 50", "blackwell", "gb10", "gb200", "gb300", "b100", "b200", "b300",
+        "rtx spark", "dgx spark", "rtx pro 6000",
+    ];
+    names.iter().any(|name| {
+        let lower = name.to_ascii_lowercase();
+        PATTERNS.iter().any(|p| lower.contains(p))
+    })
+}
+
+fn basalt_recommendations(
+    system: Option<&serde_json::Value>,
+    use_case: Option<&str>,
+) -> Vec<serde_json::Value> {
+    if use_case == Some("embedding") {
+        return Vec::new();
+    }
+    let Some(system) = system else { return Vec::new() };
+    if !basalt_blackwell_system(system) {
+        return Vec::new();
+    }
+    let Some(vram) = system["gpu_vram_gb"].as_f64().filter(|v| *v > 0.0) else {
+        return Vec::new();
+    };
+    let ram_avail = system["available_ram_gb"]
+        .as_f64()
+        .filter(|v| *v > 0.0)
+        .or_else(|| system["total_ram_gb"].as_f64())
+        .unwrap_or(0.0);
+    let mut bandwidth = 0.0f64;
+    if let Some(gpus) = system["gpus"].as_array() {
+        for gpu in gpus {
+            if let Some(bw) = gpu["memory_bandwidth_gbps"].as_f64() {
+                bandwidth = bandwidth.max(bw);
+            }
+        }
+    }
+    let scale = if bandwidth > 0.0 { (bandwidth / 1792.0).clamp(0.05, 1.5) } else { 0.0 };
+    let mut out = Vec::new();
+    for model in BASALT_MODELS {
+        if use_case == Some("multimodal") && !model.multimodal {
+            continue;
+        }
+        let best = model
+            .packs
+            .iter()
+            .filter(|p| {
+                p.min_vram_gb <= vram + 0.5
+                    && p.loaded_gb <= vram + ram_avail + 0.5
+            })
+            .max_by_key(|p| p.rank);
+        let Some(pack) = best else { continue };
+        let total_memory_gb = pack.loaded_gb;
+        let memory_required_gb = total_memory_gb.min(vram);
+        let offloaded_gb = (total_memory_gb - vram).max(0.0);
+        let estimated_tps = if scale > 0.0 {
+            pack.ref_tps.map(|tps| ((tps * scale) * 10.0).round() / 10.0)
+        } else {
+            None
+        };
+        let mut notes = vec![format!("Файл: {}.", pack.file)];
+        if offloaded_gb > 0.5 {
+            notes.push(format!("Часть экспертов (~{:.1} GB) выгружается в RAM.", offloaded_gb));
+        }
+        if estimated_tps.is_some() {
+            notes.push(if offloaded_gb > 0.5 {
+                "Оценка tok/s по ПСП GPU от замеров Basalt на RTX 5090; часть весов в RAM, реальная скорость может быть ниже.".into()
+            } else {
+                "Оценка tok/s по ПСП GPU от замеров Basalt на RTX 5090, не замер на этой машине.".into()
+            });
+        }
+        notes.push("Движок Basalt (CUDA/Blackwell): NVFP4/STQ, драфтеры DFlash 2/MTP.".into());
+        let fit_level = if vram + 0.5 >= pack.min_vram_gb + 1.0 { "Perfect" } else { "Good" };
+        out.push(serde_json::json!({
+            "name": format!("{}: {}", model.name, pack.quant),
+            "provider": "Basalt",
+            "parameter_count": model.param_count,
+            "params_b": model.params_b,
+            "context_length": pack.context,
+            "usable_context": pack.context,
+            "fit_level": fit_level,
+            "fit_label": fit_level,
+            "score": null,
+            "estimated_tps": estimated_tps,
+            "runtime": "Basalt",
+            "runtime_label": "Basalt",
+            "best_quant": pack.quant,
+            "quantization": pack.quant,
+            "format": "basalt",
+            "is_moe": model.moe,
+            "disk_size_gb": (pack.weights_gb * 100.0).round() / 100.0,
+            "memory_required_gb": (memory_required_gb * 100.0).round() / 100.0,
+            "memory_available_gb": ((vram + ram_avail) * 100.0).round() / 100.0,
+            "moe_offloaded_gb": if model.moe { Some((offloaded_gb * 100.0).round() / 100.0) } else { None },
+            "total_memory_gb": (total_memory_gb * 100.0).round() / 100.0,
+            "notes": notes,
+        }));
+    }
+    out
+}
+
 #[tauri::command]
 async fn get_model_recommendations(
     limit: Option<u32>,
@@ -4317,7 +4543,16 @@ async fn get_model_recommendations(
 ) -> Result<serde_json::Value, String> {
     let args = llmfit_recommend_args(limit, use_case.as_deref(), min_fit.as_deref())?;
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_llmfit_json(&refs).await
+    let mut result = run_llmfit_json(&refs).await?;
+    let basalt = basalt_recommendations(result.get("system"), use_case.as_deref());
+    if !basalt.is_empty() {
+        if let Some(models) = result.get_mut("models").and_then(|v| v.as_array_mut()) {
+            models.splice(0..0, basalt);
+        } else if result.is_object() {
+            result["models"] = serde_json::Value::Array(basalt);
+        }
+    }
+    Ok(result)
 }
 
 fn parse_git_credential_password(output: &str) -> Option<String> {
@@ -11152,5 +11387,73 @@ Host other
         let dirs = vec![a.clone()];
         assert_eq!(find_llmfit_in_dirs(dirs.into_iter(), "llmfit.exe"), None);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn basalt_blackwell_detection_requires_cuda_blackwell() {
+        assert!(basalt_blackwell_system(&serde_json::json!({
+            "backend": "CUDA", "gpu_name": "NVIDIA GeForce RTX 5070"
+        })));
+        assert!(basalt_blackwell_system(&serde_json::json!({
+            "backend": "CUDA", "gpus": [{"name": "NVIDIA RTX PRO 6000 Blackwell"}]
+        })));
+        assert!(!basalt_blackwell_system(&serde_json::json!({
+            "backend": "CUDA", "gpu_name": "NVIDIA GeForce RTX 4090"
+        })));
+        assert!(!basalt_blackwell_system(&serde_json::json!({
+            "backend": "ROCm", "gpu_name": "Radeon AI PRO"
+        })));
+    }
+
+    #[test]
+    fn basalt_recommendations_pick_tier_for_5070() {
+        let system = serde_json::json!({
+            "backend": "CUDA",
+            "gpu_name": "NVIDIA GeForce RTX 5070",
+            "gpu_vram_gb": 11.9,
+            "available_ram_gb": 60.0,
+            "total_ram_gb": 63.9,
+            "gpus": [{"name": "NVIDIA GeForce RTX 5070", "memory_bandwidth_gbps": 672.0}]
+        });
+        let recs = basalt_recommendations(Some(&system), None);
+        let names: Vec<&str> = recs.iter().map(|r| r["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["Qwen4-35B-A3B: STQ 2.750 bpw (12 GB)", "Muse-Glimmer-1.5-30B: STQ 2.50 bpw"]);
+        let qwen = &recs[0];
+        assert_eq!(qwen["parameter_count"], "35B");
+        assert_eq!(qwen["params_b"], 35.0);
+        assert_eq!(qwen["disk_size_gb"], 27.5);
+        assert_eq!(qwen["memory_required_gb"], 11.9);
+        assert_eq!(qwen["total_memory_gb"], 16.06);
+        assert_eq!(qwen["moe_offloaded_gb"], 4.16);
+        assert_eq!(qwen["runtime_label"], "Basalt");
+        assert_eq!(qwen["usable_context"], 131072);
+        assert_eq!(qwen["estimated_tps"], 152.6);
+        assert_eq!(qwen["format"], "basalt");
+        assert!(qwen["notes"][0].as_str().unwrap().contains("STQ-2.750bpw-12GB.basalt"));
+        assert!(recs.iter().all(|r| r["name"] != "Qwen3.8-27B: NVFP4"));
+    }
+
+    #[test]
+    fn basalt_recommendations_filter_use_case_and_hardware() {
+        let big = serde_json::json!({
+            "backend": "CUDA",
+            "gpu_name": "NVIDIA GeForce RTX 5090",
+            "gpu_vram_gb": 31.8,
+            "available_ram_gb": 120.0,
+            "gpus": [{"name": "NVIDIA GeForce RTX 5090", "memory_bandwidth_gbps": 1792.0}]
+        });
+        let all = basalt_recommendations(Some(&big), None);
+        let names: Vec<&str> = all.iter().map(|r| r["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"Qwen3.8-27B: NVFP4"));
+        assert!(names.contains(&"Gemma-4-26B-A4B: NVFP4-F8"));
+        assert!(names.contains(&"Gemma-4-12B: F8"));
+        let vision = basalt_recommendations(Some(&big), Some("multimodal"));
+        assert!(vision.iter().all(|r| r["name"] != "Gemma-4-12B: F8"));
+        assert!(basalt_recommendations(Some(&big), Some("embedding")).is_empty());
+        let non_blackwell = serde_json::json!({
+            "backend": "CUDA", "gpu_name": "NVIDIA GeForce RTX 4090", "gpu_vram_gb": 24.0, "total_ram_gb": 64.0
+        });
+        assert!(basalt_recommendations(Some(&non_blackwell), None).is_empty());
+        assert!(basalt_recommendations(None, None).is_empty());
     }
 }
