@@ -274,6 +274,32 @@ function formatBytes(bytes: number): string {
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[Math.min(i, sizes.length - 1)]}`;
 }
 
+const modelWeightsCache = new Map<string, Promise<string | null>>();
+
+function formatModelWeights(files: ModelFile[]): string | null {
+  const sizes = files.map((f) => f.size_bytes).filter((n) => n > 0);
+  if (sizes.length === 0) return null;
+  const min = Math.min(...sizes);
+  const max = Math.max(...sizes);
+  return min === max
+    ? `Веса: ${formatBytes(min)}`
+    : `Веса: от ${formatBytes(min)} до ${formatBytes(max)}`;
+}
+
+function loadModelWeights(modelId: string): Promise<string | null> {
+  let pending = modelWeightsCache.get(modelId);
+  if (!pending) {
+    pending = invoke<ModelFile[]>("list_model_files", { modelId })
+      .then((files) => formatModelWeights(Array.isArray(files) ? files : []))
+      .catch(() => {
+        modelWeightsCache.delete(modelId);
+        return null;
+      });
+    modelWeightsCache.set(modelId, pending);
+  }
+  return pending;
+}
+
 function maskSecret(v: string): string {
   return v.length < 12 ? "****" : `${v.slice(0, 3)}...${v.slice(-4)}`;
 }
@@ -3774,6 +3800,18 @@ function ModelRow({
   setDownloadButtonRef: (el: HTMLButtonElement | null) => void;
 }) {
   const isBusy = busyId === model.id;
+  const [weightsLabel, setWeightsLabel] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    loadModelWeights(model.id).then((label) => {
+      if (active) setWeightsLabel(label);
+    });
+    return () => {
+      active = false;
+    };
+  }, [model.id]);
+
   return (
     <div className="flex flex-col gap-2">
       <div className={`flex items-center justify-between gap-2 ${compact ? "px-2" : ""} rounded-md border border-edge bg-sunken ${compact ? "p-2" : "p-3"}`}>
@@ -3782,6 +3820,7 @@ function ModelRow({
           <p className="text-xs text-muted">
             {model.downloads.toLocaleString()} загрузок
             {typeof model.likes === "number" && model.likes > 0 ? ` · ${model.likes.toLocaleString()} лайков` : ""}
+            {weightsLabel ? ` · ${weightsLabel}` : ""}
           </p>
         </div>
         {model.downloaded && (
